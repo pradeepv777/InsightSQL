@@ -1,8 +1,9 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from app.core.database import get_db
-from app.models.models import Conversation, Message
+from sqlalchemy import text
+from app.core.database import get_db, engine
+from app.models.models import Conversation, Message, Dataset
 from app.schemas.chat import MessageCreateRequest, MessageResponse, ConversationResponse
 from app.services.orchestrator import QueryOrchestrator
 
@@ -90,11 +91,41 @@ def post_message(
 
 @router.delete("/{conversation_id}")
 def delete_conversation(conversation_id: str, db: Session = Depends(get_db)):
-    """Deletes a conversation session and all its associated messages and query runs."""
+    """Deletes a conversation session, its messages/query runs, and any uploaded
+    datasets that are used only by this conversation."""
     conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    
+
+    traced_ds_ids = {
+        m.metadata_json.get("dataset_id")
+        for m in db.query(Message).filter(
+            Message.conversation_id == conversation_id,
+            Message.metadata_json.isnot(None)
+        ).all()
+        if isinstance(m.metadata_json, dict) and m.metadata_json.get("dataset_id")
+    }
+
     db.delete(conv)
     db.commit()
+
+    for ds_id in traced_ds_ids:
+        ds = db.query(Dataset).filter(Dataset.id == ds_id).first()
+        if not ds:
+            continue
+        still_used = any(
+            isinstance(m.metadata_json, dict) and m.metadata_json.get("dataset_id") == ds_id
+            for m in db.query(Message).filter(
+                Message.conversation_id != conversation_id,
+                Message.metadata_json.isnot(None)
+            ).all()
+        )
+        if still_used:
+            continue
+        for tbl in ds.tables:
+            with engine.begin() as conn:
+                conn.execute(text(f'DROP TABLE IF EXISTS "{tbl.table_name}"'))
+        db.delete(ds)
+        db.commit()
+
     return {"message": "Conversation deleted successfully"}

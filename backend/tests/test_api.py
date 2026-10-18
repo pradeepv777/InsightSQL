@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
+from app.core.config import settings
 
 client = TestClient(app)
 
@@ -70,9 +71,56 @@ def test_create_conversation_and_chat():
     del_res = client.delete(f"/api/v1/conversations/{conv_id}")
     assert del_res.status_code == 200
 
-    # 11. Delete dataset
-    del_ds = client.delete(f"/api/v1/datasets/{ds_id}")
-    assert del_ds.status_code == 200
+    # 11. The dataset linked to the deleted conversation is removed automatically
+    assert client.get(f"/api/v1/datasets/{ds_id}").status_code == 404
+
+def test_conversation_delete_cascades_dataset():
+    # 1. Upload CSV
+    csv_content = b"item,amount\nA,10\nB,20\n"
+    up_res = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_cascade_sales.csv", csv_content, "text/csv")}
+    )
+    assert up_res.status_code == 200
+    ds_id = up_res.json()["id"]
+
+    # 2. Create conversation and chat with the dataset
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    msg_res = client.post(
+        f"/api/v1/conversations/{conv_id}/messages",
+        json={"message": "How many rows and columns does this dataset have?", "dataset_ids": [ds_id]}
+    )
+    assert msg_res.status_code == 200
+    assert msg_res.json()["status"] == "success"
+
+    # 3. Delete the conversation
+    del_res = client.delete(f"/api/v1/conversations/{conv_id}")
+    assert del_res.status_code == 200
+
+    # 4. The dataset (and its Postgres table) must be gone with it
+    assert client.get(f"/api/v1/datasets/{ds_id}").status_code == 404
+
+def test_fallback_answer_surfaces_degradation_warning(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_API_KEY", None)
+
+    csv_content = b"item,amount\nA,10\nB,20\n"
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_degraded.csv", csv_content, "text/csv")}
+    ).json()["id"]
+
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    msg_res = client.post(
+        f"/api/v1/conversations/{conv_id}/messages",
+        json={"message": "What is the average amount of all records?", "dataset_ids": [ds_id]}
+    )
+    assert msg_res.status_code == 200
+    data = msg_res.json()
+    assert data["status"] == "success"
+    assert any("fallback" in w.lower() for w in data["warnings"])
+
+    client.delete(f"/api/v1/conversations/{conv_id}")
+    client.delete(f"/api/v1/datasets/{ds_id}")
 
 def test_api_error_cases():
     # Invalid dataset

@@ -102,11 +102,8 @@ def delete_dataset(dataset_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Dataset not found")
         
     for tbl in dataset.tables:
-        try:
-            with engine.begin() as conn:
-                conn.execute(text(f'DROP TABLE IF EXISTS "{tbl.table_name}"'))
-        except Exception:
-            pass
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP TABLE IF EXISTS "{tbl.table_name}"'))
             
     db.delete(dataset)
     db.commit()

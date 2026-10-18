@@ -16,7 +16,7 @@ query_engine = create_engine(
     readonly_url,
     pool_pre_ping=True,
     connect_args={
-        "options": f"-c statement_timeout={settings.QUERY_TIMEOUT_MS}"
+        "options": f"-c statement_timeout={settings.QUERY_TIMEOUT_MS} -c default_transaction_read_only=on"
     } if "postgresql" in readonly_url else {}
 )
 

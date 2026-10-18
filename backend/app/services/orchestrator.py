@@ -225,7 +225,12 @@ class QueryOrchestrator:
         #    Bypasses LLM token spend and DB latency by reading cached ingestion profiles.
         if "how many rows and columns" in q_lower or ("rows and columns" in q_lower and "how many" in q_lower):
             ans = f"The dataset '{active_dataset.display_name}' contains {ds_table.row_count:,} rows and {len(col_list)} columns: {', '.join([c['name'] for c in col_list])}."
-            asst_msg = Message(conversation_id=conversation_id, role="assistant", content=ans)
+            asst_msg = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=ans,
+                metadata_json={"dataset_id": str(active_dataset.id), "table_name": table_name}
+            )
             db.add(asst_msg)
             db.commit()
             diag["final_status"] = "success"
@@ -252,7 +257,12 @@ class QueryOrchestrator:
                 null_cnt = prof.get("null_count", 0)
                 rows.append([col.column_name, null_cnt, f"{(null_cnt / max(ds_table.row_count, 1) * 100):.1f}%"])
             ans = f"Here are the missing-value counts for all columns in '{active_dataset.display_name}':"
-            asst_msg = Message(conversation_id=conversation_id, role="assistant", content=ans)
+            asst_msg = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=ans,
+                metadata_json={"dataset_id": str(active_dataset.id), "table_name": table_name}
+            )
             db.add(asst_msg)
             db.commit()
             diag["final_status"] = "success"
@@ -279,7 +289,12 @@ class QueryOrchestrator:
                 ans = f"Data definition for `{target}`: {col_def}"
             else:
                 ans = f"No documentation or definition was found for `{target}` in the uploaded dataset dictionary."
-            asst_msg = Message(conversation_id=conversation_id, role="assistant", content=ans)
+            asst_msg = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=ans,
+                metadata_json={"dataset_id": str(active_dataset.id), "table_name": table_name}
+            )
             db.add(asst_msg)
             db.commit()
             diag["final_status"] = "success"
@@ -342,6 +357,13 @@ class QueryOrchestrator:
         diag["generation_mode"] = plan_diag.get("mode", "unknown")
         diag["proposed_sql"] = sql_plan.get("sql")
 
+        fallback_modes = {"dynamic_analytical", "dynamic_analytical_fallback", "llm_fallback_dynamic"}
+        degradation_warning = (
+            "The LLM was unavailable, so a rule-based fallback engine generated this answer; "
+            "results may be less precise."
+            if diag.get("generation_mode") in fallback_modes else None
+        )
+
         # 8a. Clarification Guardrail: If query is genuinely ambiguous (e.g. unspecified fiscal quarter),
         #     ask user politely rather than guessing and returning misleading analytical numbers.
         if sql_plan.get("status") == "clarification_needed":
@@ -356,7 +378,12 @@ class QueryOrchestrator:
                 conversation_id=conversation_id,
                 role="assistant",
                 content=full_content,
-                metadata_json={"clarification_question": clarification, "status": "clarification_needed"}
+                metadata_json={
+                    "dataset_id": str(active_dataset.id),
+                    "table_name": table_name,
+                    "clarification_question": clarification,
+                    "status": "clarification_needed"
+                }
             )
             db.add(asst_msg)
             db.commit()
@@ -535,7 +562,12 @@ class QueryOrchestrator:
             diag["final_status"] = "failed"
             log_diagnostic_event(diag)
             ans = f"Query execution failed: {err_msg}"
-            asst_msg = Message(conversation_id=conversation_id, role="assistant", content=ans)
+            asst_msg = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=ans,
+                metadata_json={"dataset_id": str(active_dataset.id), "table_name": table_name}
+            )
             q_run = QueryRun(
                 conversation_id=conversation_id,
                 question=question,
@@ -712,5 +744,5 @@ class QueryOrchestrator:
             "visualization": visualization,
             "status": "success",
             "clarification_question": None,
-            "warnings": []
+            "warnings": [degradation_warning] if degradation_warning else []
         }
