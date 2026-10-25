@@ -17,6 +17,19 @@ _HEADING_COLUMN_NAMES = {
     "category_name", "heading_name",
 }
 
+_PERCENTAGE_RATE_EXCLUSIONS = {"dailyrate", "hourlyrate", "monthlyrate"}
+
+
+def _is_percentage_column(name: str) -> bool:
+    """Daily/hourly/monthly rates are money, not percentages."""
+    col = str(name).lower()
+    if "pct" in col or "percent" in col:
+        return True
+    if col in _PERCENTAGE_RATE_EXCLUSIONS:
+        return False
+    return col.endswith("rate")
+
+
 def _format_cell_value(val: Any, col_name: str = "") -> str:
     """Consolidated number and currency formatter for analytical summaries."""
     if val is None:
@@ -605,14 +618,32 @@ class QueryOrchestrator:
         row_cnt = len(formatted_rows)
         visualization = None
 
-        if row_cnt == 0:
+        is_full_table_request = bool(
+            re.match(r"^\s*select\s+\*\s+from\b", q_lower)
+            or re.match(r"^\s*show\s+(all\s+)?(the\s+)?(complete\s+)?(rows|table|data|dataset)\b", q_lower)
+        )
+
+        if is_full_table_request and row_cnt:
+            summary = (
+                f"Showing {row_cnt:,} row{'s' if row_cnt != 1 else ''} and "
+                f"{len(cols)} column{'s' if len(cols) != 1 else ''} from "
+                f"'{active_dataset.display_name}' in the table below."
+            )
+            visualization = None
+
+        elif row_cnt == 0:
             summary = f"{explanation} The query completed successfully, but returned 0 rows."
 
         elif row_cnt == 1:
             col_name = cols[0].lower()
             fmt = _format_cell_value(formatted_rows[0][0], cols[0])
             if len(cols) == 1:
-                if any(k in col_name for k in ["count", "total", "rows", "matching"]):
+                noun = "employee" if fmt.strip() == "1" else "employees"
+                if "attrit" in col_name:
+                    summary = f"{fmt} {noun} left the company (attrition = 'Yes')."
+                elif "employee" in col_name:
+                    summary = f"There are {fmt} {noun} in this dataset."
+                elif any(k in col_name for k in ["count", "total", "rows", "matching"]):
                     summary = f"{cols[0].replace('_', ' ').capitalize()}: {fmt}."
                 else:
                     summary = f"{explanation} Result: {fmt}."
@@ -631,23 +662,26 @@ class QueryOrchestrator:
                 if len(cols) > 6:
                     summary += f" Plus {len(cols) - 6} more fields in the table below."
 
-        elif row_cnt > 1 and any(k in c.lower() for c in cols for k in ["rate", "pct", "percent"]):
-            rate_col = next(c for c in cols if any(k in c.lower() for k in ["rate", "pct", "percent"]))
+        elif row_cnt > 1 and any(_is_percentage_column(c) for c in cols):
+            rate_col = next(c for c in cols if _is_percentage_column(c))
             rate_idx = cols.index(rate_col)
             tot_idx = next((i for i, c in enumerate(cols) if any(k in c.lower() for k in ["total", "count", "rows"]) and i != rate_idx), None)
             cnt_idx = next((i for i, c in enumerate(cols) if any(k in c.lower() for k in ["count", "events", "positives", "matching"]) and i not in (0, rate_idx, tot_idx)), None)
             metric_idx = next((i for i, c in enumerate(cols) if i not in (0, rate_idx, tot_idx, cnt_idx) and any(k in c.lower() for k in ["avg", "income", "salary", "amount", "cost"])), None)
 
             lines = [f"{explanation}"]
-            for r in formatted_rows:
-                base = f"- {r[0]}: {r[rate_idx]}%"
+            for r in formatted_rows[:5]:
+                base = f"- {r[0]}: {_format_cell_value(r[rate_idx], rate_col)}%"
                 if tot_idx is not None and cnt_idx is not None:
-                    base += f" ({r[cnt_idx]} out of {r[tot_idx]})"
+                    base += f" ({r[cnt_idx]} of {r[tot_idx]} employees)"
                 if metric_idx is not None:
                     base += f" with {cols[metric_idx].replace('_', ' ')}: {_format_cell_value(r[metric_idx], cols[metric_idx])}"
                 lines.append(base)
+            if row_cnt > 5:
+                lines.append(f"(Showing 5 of {row_cnt:,} groups.)")
             summary = "\n".join(lines)
-            visualization = {"type": "bar", "x": cols[0], "y": rate_col}
+            if row_cnt <= 20:
+                visualization = {"type": "bar", "x": cols[0], "y": rate_col}
 
         elif row_cnt <= 5 and len(cols) == 2:
             items = [f"{r[0]}: {_format_cell_value(r[1], cols[1])}" for r in formatted_rows]
@@ -662,7 +696,7 @@ class QueryOrchestrator:
             except (ValueError, TypeError):
                 pass
 
-        elif row_cnt <= 20:
+        else:
             heading_idx = next(
                 (
                     i for i, c in enumerate(cols)
@@ -691,8 +725,6 @@ class QueryOrchestrator:
                     visualization = {"type": "bar", "x": cols[0], "y": cols[1]}
                 except (ValueError, TypeError):
                     pass
-        else:
-            summary = f"{explanation} Returned {row_cnt:,} record{'s' if row_cnt != 1 else ''}."
 
         # 11b. Multi-Section Splitting:
         #      When a user asks for separate tables or comparisons (e.g. "Highest and Lowest Calories Burnt"),
