@@ -89,7 +89,8 @@ def test_execution_failure_triggers_llm_self_correction(dataset_id, monkeypatch)
     assert res["status"] == "success"
     assert len(repair_calls) == 1
     assert "c.sales" in repair_calls[0]["failed_sql"]
-    assert "does not exist" in repair_calls[0]["db_error"]
+    # PostgreSQL says "column ... does not exist"; SQLite says "no such column".
+    assert ("does not exist" in repair_calls[0]["db_error"]) or ("no such column" in repair_calls[0]["db_error"])
     # Final executed SQL must be the repaired one (the security policy may append its row cap)
     assert res["sql"].startswith(f"SELECT city, SUM(sales) AS total_sales FROM {table_name} GROUP BY city")
     assert res["row_count"] == 3

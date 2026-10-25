@@ -1,0 +1,36 @@
+# Render Blueprint for the InsightSQL API (free web service).
+#
+# Demo mode: SQLite lives inside the container, so datasets and chats reset on
+# every restart, deploy, or wake-from-sleep. That is fine for a sample demo.
+# For durable data, set DATABASE_URL to a free Neon Postgres instead (see README).
+services:
+  - type: web
+    name: insightsql-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/v1/health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        value: sqlite:////tmp/ai_analyst.db
+      - key: GROQ_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: openai/gpt-oss-20b
+      - key: LLM_PROVIDER
+        value: groq
+      # Free instance has 512 MB RAM, so keep uploads small.
+      - key: MAX_UPLOAD_MB
+        value: "20"
+      - key: MAX_IMPORT_ROWS
+        value: "100000"
+      - key: QUERY_TIMEOUT_MS
+        value: "5000"
+      - key: MAX_RESULT_ROWS
+        value: "500"
+      # JSON array containing the deployed frontend origin(s).
+      - key: ALLOWED_ORIGINS
+        sync: false

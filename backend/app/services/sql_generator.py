@@ -62,6 +62,33 @@ Return JSON format:
 }
 """
 
+_SQLITE_GUIDANCE = """
+SQLite syntax rules:
+- Use SQLite functions: strftime()/date()/julianday() instead of TO_CHAR, DATE_TRUNC, EXTRACT, or INTERVAL.
+- Never use PostgreSQL `::` casts. Use CAST(x AS REAL), CAST(x AS TEXT), or plain ROUND(x, 2).
+- Use || for string concatenation.
+"""
+
+
+def _dialect_name() -> str:
+    return "SQLite" if settings.SQL_DIALECT == "sqlite" else "PostgreSQL"
+
+
+def _dialect_prompt(prompt: str) -> str:
+    """Adapts the shared prompt to the configured database dialect."""
+    rendered = prompt.replace("PostgreSQL", _dialect_name())
+    if settings.SQL_DIALECT == "sqlite":
+        rendered += _SQLITE_GUIDANCE
+    return rendered
+
+
+def _round_avg(column: str) -> str:
+    """PostgreSQL needs a numeric cast before rounding; SQLite does not."""
+    if settings.SQL_DIALECT == "sqlite":
+        return f'ROUND(AVG("{column}"), 2)'
+    return f'ROUND(AVG("{column}")::numeric, 2)'
+
+
 def _transform_sql_to_only_column(sql: str, target_col: str) -> Optional[str]:
     """
     AST Query Transformer for Conversational Column Refinements (e.g. 'only calories column').
@@ -75,7 +102,7 @@ def _transform_sql_to_only_column(sql: str, target_col: str) -> Optional[str]:
         and swaps the data columns for the requested `target_col`.
     """
     try:
-        parsed = sqlglot.parse_one(sql, read="postgres")
+        parsed = sqlglot.parse_one(sql, read=settings.SQL_DIALECT)
         heading_names = {
             "heading", "section", "table", "category", "type", "label",
             "title", "subset", "tag", "group", "result_table"
@@ -112,7 +139,7 @@ def _transform_sql_to_only_column(sql: str, target_col: str) -> Optional[str]:
                 
             select.set("expressions", new_selects)
             
-        return parsed.sql(dialect="postgres")
+        return parsed.sql(dialect=settings.SQL_DIALECT)
     except Exception as e:
         logger.warning(f"AST transform failed: {e}. Trying regex replacement.")
         # Regex fallback for UNION ALL with heading
@@ -308,7 +335,7 @@ class SQLGenerator:
                     response = client.chat.completions.create(
                         model=current_model,
                         messages=[
-                            {"role": "system", "content": SQL_SYSTEM_PROMPT},
+                            {"role": "system", "content": _dialect_prompt(SQL_SYSTEM_PROMPT)},
                             {"role": "user", "content": user_prompt}
                         ],
                         response_format={"type": "json_object"},
@@ -422,7 +449,7 @@ class SQLGenerator:
             f"Schema:\n{schema_desc}\n\n"
             f"History:\n{history_str}\n\n"
             f"Failed SQL:\n{failed_sql}\n\n"
-            f"PostgreSQL Error:\n{db_error}\n\n"
+            f"{_dialect_name()} Error:\n{db_error}\n\n"
             f"Return the corrected query as JSON."
         )
 
@@ -447,7 +474,7 @@ class SQLGenerator:
             response = client.chat.completions.create(
                 model=model_name,
                 messages=[
-                    {"role": "system", "content": SQL_REPAIR_SYSTEM_PROMPT},
+                    {"role": "system", "content": _dialect_prompt(SQL_REPAIR_SYSTEM_PROMPT)},
                     {"role": "user", "content": repair_prompt}
                 ],
                 response_format={"type": "json_object"},
@@ -576,7 +603,21 @@ class SQLGenerator:
                             "clarification_question": None
                         }
 
-        # 1b. Follow-up query changing a filter while preserving previous request's context
+        # 1b. First-turn numeric filter (e.g. "Show properties where bedrooms > 3")
+        if is_filter_change and not conversation_context:
+            comp_match = re.search(r'([a-zA-Z_]+)\s*(>=|<=|>|<|=|!=)\s*([0-9.]+)', q)
+            if comp_match:
+                c_name, op, val = comp_match.group(1).lower(), comp_match.group(2), comp_match.group(3)
+                col_real = col_map.get(c_name)
+                if col_real:
+                    return {
+                        "status": "query",
+                        "sql": f'SELECT * FROM "{table_name}" WHERE "{col_real}" {op} {val};',
+                        "explanation": f"Filtered records where {col_real} {op} {val}.",
+                        "clarification_question": None
+                    }
+
+        # 1c. Follow-up query changing a filter while preserving previous request's context
         if is_filter_change and conversation_context:
             last_sql = None
             for m in reversed(conversation_context):
@@ -592,12 +633,12 @@ class SQLGenerator:
                 if col_real:
                     if last_sql:
                         try:
-                            parsed = sqlglot.parse_one(last_sql, read="postgres")
+                            parsed = sqlglot.parse_one(last_sql, read=settings.SQL_DIALECT)
                             new_cond = f'"{col_real}" {op} {val}'
-                            where_expr = sqlglot.parse_one(f"SELECT * FROM t WHERE {new_cond}", read="postgres").find(exp.Where)
+                            where_expr = sqlglot.parse_one(f"SELECT * FROM t WHERE {new_cond}", read=settings.SQL_DIALECT).find(exp.Where)
                             if isinstance(parsed, exp.Select):
                                 parsed.set("where", where_expr)
-                                sql = parsed.sql(dialect="postgres")
+                                sql = parsed.sql(dialect=settings.SQL_DIALECT)
                             else:
                                 proj_match = re.search(r'SELECT\s+(.*?)\s+FROM', last_sql, flags=re.IGNORECASE)
                                 proj = proj_match.group(1) if proj_match else "*"
@@ -638,7 +679,7 @@ class SQLGenerator:
 
             if prev_group_col and metric_col:
                 sql = (
-                    f'SELECT ROUND(AVG("{metric_col}")::numeric, 2) AS avg_{metric_col} '
+                    f'SELECT {_round_avg(metric_col)} AS avg_{metric_col} '
                     f'FROM "{table_name}" '
                     f'WHERE "{prev_group_col}" = ('
                     f'SELECT "{prev_group_col}" FROM "{table_name}" '
@@ -711,7 +752,7 @@ class SQLGenerator:
                 val_col = find_col(["income", "salary", "amount", "price", "sales", "revenue", "value", "cost"], prefer_numeric=True)
             cond_col = next((col_map[c] for c in col_names if len(c) > 2 and (c in q or (c in ["attrition", "churn"] and any(k in q for k in ["left", "resigned", "quit", "churn"]))) and c != (val_col or '').lower()), None)
             if cond_col and val_col:
-                sql = f'SELECT ROUND(AVG("{val_col}")::numeric, 2) AS avg_{val_col} FROM "{table_name}" WHERE LOWER(CAST("{cond_col}" AS text)) IN (\'yes\', \'true\', \'1\', \'y\');'
+                sql = f'SELECT {_round_avg(val_col)} AS avg_{val_col} FROM "{table_name}" WHERE LOWER(CAST("{cond_col}" AS text)) IN (\'yes\', \'true\', \'1\', \'y\');'
                 return {
                     "status": "query",
                     "sql": sql,
@@ -744,7 +785,7 @@ class SQLGenerator:
         # 6. Unfiltered Average (e.g. "What is the average value of all orders?")
         if "average" in q or "avg" in q or "mean" in q:
             val_col = find_col(["net_amount", "order_value", "total", "amount", "price", "sales", "val", "cost", "revenue", "monthlyincome", "income", "salary"], prefer_numeric=True)
-            sql = f'SELECT ROUND(AVG("{val_col}")::numeric, 2) AS average_{val_col} FROM "{table_name}";'
+            sql = f'SELECT {_round_avg(val_col)} AS average_{val_col} FROM "{table_name}";'
             return {
                 "status": "query",
                 "sql": sql,
@@ -797,7 +838,11 @@ class SQLGenerator:
             date_col = find_col(["order_date", "date", "time", "created"])
             val_col = find_col(["net_amount", "revenue", "sales", "amount", "total"], prefer_numeric=True)
             if date_col and val_col:
-                sql = f'SELECT TO_CHAR("{date_col}", \'YYYY-MM\') AS month, SUM("{val_col}") AS monthly_{val_col} FROM "{table_name}" GROUP BY month ORDER BY month;'
+                if settings.SQL_DIALECT == "sqlite":
+                    month_expr = f'strftime(\'%Y-%m\', "{date_col}")'
+                else:
+                    month_expr = f'TO_CHAR("{date_col}", \'YYYY-MM\')'
+                sql = f'SELECT {month_expr} AS month, SUM("{val_col}") AS monthly_{val_col} FROM "{table_name}" GROUP BY month ORDER BY month;'
                 return {
                     "status": "query",
                     "sql": sql,

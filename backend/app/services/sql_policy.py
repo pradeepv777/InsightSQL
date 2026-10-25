@@ -16,6 +16,11 @@ DISALLOWED_SCHEMAS = {
     "pg_catalog", "information_schema", "pg_toast"
 }
 
+# Catalog tables exposed by SQLite (and equivalents) are never dataset tables.
+DISALLOWED_TABLES = {
+    "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"
+}
+
 # High-risk mutation and administrative keywords checked as an initial regex barrier
 DISALLOWED_KEYWORDS = [
     "drop ", "delete ", "insert ", "update ", "truncate ", "alter ",
@@ -68,9 +73,10 @@ class SQLPolicyValidator:
             if re.search(r'\b' + re.escape(kw.strip()) + r'\b', lower_sql):
                 raise SQLPolicyError(f"Prohibited SQL keyword detected: {kw.strip().upper()}", "DISALLOWED_KEYWORD")
 
-        # 2. Parse using sqlglot with PostgreSQL dialect rules
+        # 2. Parse using sqlglot with the configured database dialect
+        dialect = settings.SQL_DIALECT
         try:
-            expressions = sqlglot.parse(clean_sql, read="postgres")
+            expressions = sqlglot.parse(clean_sql, read=dialect)
         except Exception as e:
             raise SQLPolicyError(f"SQL syntax error: {str(e)}", "SYNTAX_ERROR")
 
@@ -102,9 +108,9 @@ class SQLPolicyValidator:
                 table_name = node.name.lower()
                 schema_name = node.db.lower() if node.db else ""
                 
-                # Block queries against internal PostgreSQL schemas
-                if schema_name in DISALLOWED_SCHEMAS:
-                    raise SQLPolicyError(f"Access to system schema '{schema_name}' is forbidden", "UNAUTHORIZED_SCHEMA")
+                # Block queries against internal system schemas/catalogs
+                if schema_name in DISALLOWED_SCHEMAS or table_name in DISALLOWED_TABLES:
+                    raise SQLPolicyError(f"Access to system table or schema '{schema_name or table_name}' is forbidden", "UNAUTHORIZED_SCHEMA")
                 
                 # Ignore internal Common Table Expression (CTE) aliases (e.g. `WITH temp_tbl AS (...)`)
                 ctes = [cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)]
@@ -132,4 +138,4 @@ class SQLPolicyValidator:
             except Exception:
                 pass
 
-        return root.sql(dialect="postgres")
+        return root.sql(dialect=dialect)

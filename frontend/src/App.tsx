@@ -5,8 +5,9 @@ import { ThemeToggle } from './components/ThemeToggle';
 import { WelcomeUpload } from './components/WelcomeUpload';
 import { ChatMessage } from './components/ChatMessage';
 import { ChatInput } from './components/ChatInput';
+import { apiUrl } from './api';
 
-const MAX_FILE_SIZE_MB = 100;
+const MAX_FILE_SIZE_MB = Number(import.meta.env.VITE_MAX_UPLOAD_MB) || 100;
 
 export default function App() {
   const [messages, setMessages] = useState<MessageItem[]>([]);
@@ -38,7 +39,7 @@ export default function App() {
             setConversationId(savedConvId);
             setActiveDataset(parsed);
 
-            const res = await fetch(`/api/v1/conversations/${savedConvId}/messages`);
+            const res = await fetch(apiUrl(`/api/v1/conversations/${savedConvId}/messages`));
             if (res.ok) {
               const msgs = await res.json();
               if (Array.isArray(msgs) && msgs.length > 0) {
@@ -68,7 +69,7 @@ export default function App() {
       }
 
       try {
-        const res = await fetch('/api/v1/conversations', { method: 'POST' });
+        const res = await fetch(apiUrl('/api/v1/conversations'), { method: 'POST' });
         if (res.ok) {
           const data = await res.json();
           setConversationId(data.id);
@@ -99,7 +100,7 @@ export default function App() {
     setInput('');
     setUploadError(null);
     try {
-      const res = await fetch('/api/v1/conversations', { method: 'POST' });
+      const res = await fetch(apiUrl('/api/v1/conversations'), { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
         setConversationId(data.id);
@@ -124,7 +125,7 @@ export default function App() {
     setIsLoading(true);
 
     try {
-      const res = await fetch(`/api/v1/conversations/${conversationId}/messages`, {
+      const res = await fetch(apiUrl(`/api/v1/conversations/${conversationId}/messages`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -189,7 +190,7 @@ export default function App() {
     setIsLoading(true);
 
     try {
-      const res = await fetch(`/api/v1/conversations/${conversationId}/messages`, {
+      const res = await fetch(apiUrl(`/api/v1/conversations/${conversationId}/messages`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -262,7 +263,7 @@ export default function App() {
       const formData = new FormData();
       formData.append('file', file);
 
-      const res = await fetch('/api/v1/datasets/upload', {
+      const res = await fetch(apiUrl('/api/v1/datasets/upload'), {
         method: 'POST',
         body: formData,
       });

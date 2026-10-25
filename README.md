@@ -114,6 +114,58 @@ Access the web client at `http://localhost:5173`.
 
 ---
 
+## Deploy for Free
+
+A split deployment is the only setup that stays free past 30 days. Vercel cannot host the backend: its functions cap request bodies at 4.5 MB (uploads are up to 100 MB) and run statelessly.
+
+| Component | Host | Free limits |
+| :--- | :--- | :--- |
+| Frontend (static) | **Vercel Hobby** | No card, never sleeps |
+| Backend (Docker) | **Render Free web service** | 512 MB RAM, sleeps after 15 min idle |
+| Database | **SQLite inside the container** | Ephemeral: resets on restart/deploy |
+
+**Demo mode.** `render.yaml` presets `DATABASE_URL=sqlite:////tmp/ai_analyst.db`, so uploaded datasets and chat history disappear whenever Render restarts the container (idle sleep, deploy, crash, platform maintenance). For a sample demo that is fine. For durable data, switch to the optional Neon Postgres below.
+
+Do not use Render's free Postgres: it is deleted 30 days after creation. Render's free tier also has no persistent disk.
+
+### 1. Backend (Render)
+
+1. Push this repo to GitHub, then in Render choose **New → Blueprint** and select it. `render.yaml` defines the service.
+2. Fill the prompted secrets:
+   - `GROQ_API_KEY` — your Groq key.
+   - `ALLOWED_ORIGINS` — JSON array with the Vercel origin, e.g. `["https://your-app.vercel.app"]` (no trailing slash).
+3. Deploy and verify `https://<service>.onrender.com/api/v1/health` reports `"database": "connected"`.
+
+The blueprint lowers `MAX_UPLOAD_MB` to 20 and `MAX_IMPORT_ROWS` to 100000 to fit the 512 MB instance.
+
+### 2. Frontend (Vercel)
+
+1. Import the repo in Vercel and set **Root Directory** to `frontend` (the Vite preset is detected).
+2. Add environment variables:
+   - `VITE_API_URL` = `https://<service>.onrender.com`
+   - `VITE_MAX_UPLOAD_MB` = `20` (must match the backend)
+3. Deploy, then add that Vercel URL to `ALLOWED_ORIGINS` on Render and redeploy the backend.
+
+`frontend/src/api.ts` prefixes every request with `VITE_API_URL`; when it is unset, requests stay relative and the Vite dev proxy handles local development.
+
+**Expected trade-offs:** the first request after 15 idle minutes waits ~30–60s for Render to wake the container, and any data uploaded before a restart is gone. Both are acceptable for a demo.
+
+### Optional: durable data with Neon
+
+1. Create a project at [neon.com](https://neon.com) and copy the **direct** (non-`-pooler`) connection string.
+2. Rewrite the scheme for SQLAlchemy/psycopg:
+   ```text
+   postgresql+psycopg://USER:PASSWORD@ep-xxx.aws.neon.tech/neondb?sslmode=require
+   ```
+   Avoid the `-pooler` host: PgBouncer transaction mode conflicts with psycopg's prepared statements.
+3. In Render, set `DATABASE_URL` to that value and redeploy. The app creates its tables on startup.
+
+### Optional: keep the demo warm
+
+A cron job (e.g. cron-job.org) calling `/api/v1/health` every 10 minutes avoids most cold starts, but it does **not** preserve SQLite data and consumes the 750 instance-hour monthly allowance (744 hours in a 31-day month). Leave it out unless the wake-up delay matters.
+
+---
+
 ## Testing & Evaluation
 
 InsightSQL includes a comprehensive evaluation and regression suite validating query generation correctness, AST security, and conversational context:

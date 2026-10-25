@@ -16,8 +16,8 @@ client = TestClient(app)
 @pytest.fixture(scope="module")
 def exercise_dataset_id():
     db = SessionLocal()
-    # Check if exercise/data dataset is already present
-    ds = db.query(Dataset).filter(Dataset.display_name.ilike("%data%")).first()
+    # Reuse only the exercise dataset; a broad "%data%" match can pick another fixture.
+    ds = db.query(Dataset).filter(Dataset.source_filename == "exercise_data.csv").first()
     if ds and ds.status == "ready":
         ds_id = ds.id
         db.close()

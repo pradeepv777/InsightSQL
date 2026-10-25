@@ -3,7 +3,7 @@ import uuid
 import re
 import json
 from io import BytesIO
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -36,16 +36,30 @@ def generate_safe_table_name() -> str:
     uid = uuid.uuid4().hex[:12]
     return f"ds_tbl_{uid}"
 
-def map_dtype_to_postgres(series: pd.Series) -> str:
+def map_dtype_to_db(series: pd.Series, dialect: Optional[str] = None) -> str:
     """
-    Conservatively maps pandas Series data types to native PostgreSQL storage types:
-    - 64-bit ints -> BIGINT, smaller ints -> INTEGER
-    - Floating point -> DOUBLE PRECISION
-    - Datetime or string-encoded timestamps -> TIMESTAMP
-    - Fallback -> TEXT (safe for mixed-type columns)
+    Conservatively maps pandas Series data types to native storage types:
+    - PostgreSQL: BIGINT / INTEGER / DOUBLE PRECISION / TIMESTAMP / TEXT
+    - SQLite: INTEGER / REAL / TIMESTAMP / TEXT
+    Datetime or string-encoded timestamps become TIMESTAMP; mixed values fall back to TEXT.
     """
+    dialect = dialect or settings.SQL_DIALECT
     dtype_str = str(series.dtype).lower()
-    
+
+    if dialect == "sqlite":
+        if "int" in dtype_str:
+            return "INTEGER"
+        if "float" in dtype_str or "double" in dtype_str:
+            return "REAL"
+        if "bool" in dtype_str:
+            return "BOOLEAN"
+        if "datetime" in dtype_str:
+            return "TIMESTAMP"
+        non_nulls = series.dropna().head(50)
+        if len(non_nulls) > 0 and pd.to_datetime(non_nulls, errors='coerce', format='mixed').notnull().all():
+            return "TIMESTAMP"
+        return "TEXT"
+
     if "int64" in dtype_str:
         return "BIGINT"
     elif "int32" in dtype_str or "int16" in dtype_str or "int8" in dtype_str:
@@ -62,6 +76,11 @@ def map_dtype_to_postgres(series: pd.Series) -> str:
         if len(non_nulls) > 0 and pd.to_datetime(non_nulls, errors='coerce', format='mixed').notnull().all():
             return "TIMESTAMP"
         return "TEXT"
+
+
+def map_dtype_to_postgres(series: pd.Series) -> str:
+    """Backward-compatible PostgreSQL-only alias."""
+    return map_dtype_to_db(series, "postgres")
 
 class IngestionService:
     """
@@ -183,10 +202,10 @@ class IngestionService:
         table_name = generate_safe_table_name()
         
         try:
-            # 3. Infer native PostgreSQL data types for each column
+            # 3. Infer native database types for each column
             col_types = {}
             for col in df.columns:
-                col_types[col] = map_dtype_to_postgres(df[col])
+                col_types[col] = map_dtype_to_db(df[col])
                 
             # 4. Create internal PostgreSQL table with quoted identifiers
             col_defs = [f'"{col}" {col_types[col]}' for col in df.columns]
@@ -198,12 +217,10 @@ class IngestionService:
             # 5. Load records to PostgreSQL table in 5,000-row chunks
             # Explicitly coerce values into their target types to prevent insertion failures
             clean_df = df.copy()
-            for col, pg_type in col_types.items():
-                if pg_type == "TIMESTAMP":
+            for col, col_type in col_types.items():
+                if col_type == "TIMESTAMP":
                     clean_df[col] = pd.to_datetime(clean_df[col], errors='coerce')
-                elif pg_type in ("INTEGER", "BIGINT"):
-                    clean_df[col] = pd.to_numeric(clean_df[col], errors='coerce')
-                elif pg_type == "DOUBLE PRECISION":
+                elif col_type in ("INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION"):
                     clean_df[col] = pd.to_numeric(clean_df[col], errors='coerce')
 
             clean_df.to_sql(

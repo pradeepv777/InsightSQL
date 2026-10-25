@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    @property
+    def SQL_DIALECT(self) -> str:
+        """sqlglot dialect matching the configured database."""
+        return "sqlite" if self.DATABASE_URL.startswith("sqlite") else "postgres"
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         if not self.LLM_API_KEY:
