@@ -599,15 +599,30 @@ class QueryOrchestrator:
         if row_cnt == 0:
             summary = f"{explanation} The query completed successfully, but returned 0 rows."
 
-        elif row_cnt == 1 and len(cols) == 1:
+        elif row_cnt == 1:
             col_name = cols[0].lower()
             fmt = _format_cell_value(formatted_rows[0][0], cols[0])
-            if any(k in col_name for k in ["count", "total", "rows", "matching"]):
-                summary = f"There are **{fmt}** records matching your query."
+            if len(cols) == 1:
+                if any(k in col_name for k in ["count", "total", "rows", "matching"]):
+                    summary = f"There are {fmt} records matching your query."
+                else:
+                    summary = f"{explanation} Result: {fmt}."
             else:
-                summary = f"{explanation} Result: **{fmt}**."
+                # A single record is best explained by its actual field values.
+                # The old rate-chart branch used to hijack this case and print
+                # e.g. "- 20: 1362% with monthlyincome: $1,009.00".
+                lead = (explanation or "Query result").strip()
+                if not lead.endswith((".", "!", "?")):
+                    lead += "."
+                fields = [
+                    f"{cols[i].replace('_', ' ')}: {_format_cell_value(formatted_rows[0][i], cols[i])}"
+                    for i in range(min(len(cols), 6))
+                ]
+                summary = f"{lead} {'; '.join(fields)}."
+                if len(cols) > 6:
+                    summary += f" Plus {len(cols) - 6} more fields in the table below."
 
-        elif any(k in c.lower() for c in cols for k in ["rate", "pct", "percent"]):
+        elif row_cnt > 1 and any(k in c.lower() for c in cols for k in ["rate", "pct", "percent"]):
             rate_col = next(c for c in cols if any(k in c.lower() for k in ["rate", "pct", "percent"]))
             rate_idx = cols.index(rate_col)
             tot_idx = next((i for i, c in enumerate(cols) if any(k in c.lower() for k in ["total", "count", "rows"]) and i != rate_idx), None)
@@ -616,7 +631,7 @@ class QueryOrchestrator:
 
             lines = [f"{explanation}"]
             for r in formatted_rows:
-                base = f"- **{r[0]}**: {r[rate_idx]}%"
+                base = f"- {r[0]}: {r[rate_idx]}%"
                 if tot_idx is not None and cnt_idx is not None:
                     base += f" ({r[cnt_idx]} out of {r[tot_idx]})"
                 if metric_idx is not None:
