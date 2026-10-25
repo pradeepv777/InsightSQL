@@ -11,6 +11,12 @@ from app.services.sql_generator import SQLGenerator
 from app.services.rag import RAGService
 from app.core.logging import log_diagnostic_event, logger
 
+_HEADING_COLUMN_NAMES = {
+    "heading", "section", "table", "category", "type", "label",
+    "title", "subset", "tag", "group", "result_table", "table_name",
+    "category_name", "heading_name",
+}
+
 def _format_cell_value(val: Any, col_name: str = "") -> str:
     """Consolidated number and currency formatter for analytical summaries."""
     if val is None:
@@ -223,7 +229,10 @@ class QueryOrchestrator:
 
         # 4. Fast-Path Optimization: Check for direct metadata profile questions.
         #    Bypasses LLM token spend and DB latency by reading cached ingestion profiles.
-        if "how many rows and columns" in q_lower or ("rows and columns" in q_lower and "how many" in q_lower):
+        asks_rows = any(w in q_lower for w in ["row", "record"])
+        asks_columns = "column" in q_lower
+        asks_count = any(w in q_lower for w in ["how many", "count", "total", "number"])
+        if asks_rows and asks_columns and asks_count:
             ans = f"The dataset '{active_dataset.display_name}' contains {ds_table.row_count:,} rows and {len(col_list)} columns: {', '.join([c['name'] for c in col_list])}."
             asst_msg = Message(
                 conversation_id=conversation_id,
@@ -604,7 +613,7 @@ class QueryOrchestrator:
             fmt = _format_cell_value(formatted_rows[0][0], cols[0])
             if len(cols) == 1:
                 if any(k in col_name for k in ["count", "total", "rows", "matching"]):
-                    summary = f"There are {fmt} records matching your query."
+                    summary = f"{cols[0].replace('_', ' ').capitalize()}: {fmt}."
                 else:
                     summary = f"{explanation} Result: {fmt}."
             else:
@@ -653,9 +662,29 @@ class QueryOrchestrator:
             except (ValueError, TypeError):
                 pass
 
-        elif row_cnt <= 20 and len(cols) <= 4:
-            items = [f"{r[0]} ({r[1]})" if len(r) > 1 else str(r[0]) for r in formatted_rows[:5]]
-            summary = f"{explanation} Returned {row_cnt:,} records. Top entries: {', '.join(items)}."
+        elif row_cnt <= 20:
+            heading_idx = next(
+                (
+                    i for i, c in enumerate(cols)
+                    if c.lower() in _HEADING_COLUMN_NAMES
+                    or any(c.lower().endswith(s) for s in ("_heading", "_label", "_section", "_title"))
+                ),
+                None,
+            )
+            lines = [f"{explanation}"]
+            for r in formatted_rows[:5]:
+                detail_indices = [i for i in range(len(cols)) if i != heading_idx][:5]
+                details = "; ".join(
+                    f"{cols[i].replace('_', ' ')}: {_format_cell_value(r[i], cols[i])}"
+                    for i in detail_indices
+                )
+                if heading_idx is not None:
+                    lines.append(f"- {r[heading_idx]}: {details}")
+                else:
+                    lines.append(f"- {details}")
+            if row_cnt > 5:
+                lines.append(f"(Showing 5 of {row_cnt:,} rows.)")
+            summary = "\n".join(lines)
             if len(cols) == 2 and len(formatted_rows[0]) > 1:
                 try:
                     float(formatted_rows[0][1])
@@ -673,11 +702,7 @@ class QueryOrchestrator:
         sections = None
         if cols and len(cols) > 1:
             heading_col_idx = None
-            heading_candidates = [
-                "heading", "section", "table", "category", "type", "label",
-                "title", "subset", "tag", "group", "result_table", "table_name",
-                "category_name", "heading_name"
-            ]
+            heading_candidates = _HEADING_COLUMN_NAMES
             
             # Check 1: Find a column whose name indicates a heading / section
             for idx, c in enumerate(cols):
