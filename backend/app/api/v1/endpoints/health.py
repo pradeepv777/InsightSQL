@@ -6,6 +6,7 @@ from app.core.database import get_db
 router = APIRouter()
 
 @router.get("")
+@router.head("")
 def health_check(db: Session = Depends(get_db)):
     """Health check validating API and database connectivity."""
     db_ok = False

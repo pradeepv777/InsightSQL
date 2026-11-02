@@ -11,6 +11,12 @@ def test_api_health():
     data = response.json()
     assert data["status"] in ["healthy", "degraded"]
 
+    head_response = client.head("/api/v1/health")
+    assert head_response.status_code == 200
+
+    root_head = client.head("/")
+    assert root_head.status_code == 200
+
 def test_create_conversation_and_chat():
     # 1. Create conversation
     conv_res = client.post("/api/v1/conversations")

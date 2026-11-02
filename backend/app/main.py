@@ -30,6 +30,7 @@ app.include_router(conversations.router, prefix=f"{settings.API_V1_PREFIX}/conve
 app.include_router(health.router, prefix=f"{settings.API_V1_PREFIX}/health", tags=["health"])
 
 @app.get("/")
+@app.head("/")
 def root():
     return {
         "name": settings.PROJECT_NAME,

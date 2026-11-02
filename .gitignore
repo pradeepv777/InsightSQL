@@ -4,6 +4,11 @@
 !.env.example
 backend/.env
 
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
 # Python
 __pycache__/
 *.py[cod]
@@ -33,6 +38,9 @@ yarn-error.log*
 
 # Archify diagrams
 .archify/
+
+# Understand Anything knowledge graph
+.ua/
 
 # OS & Editors
 .DS_Store
