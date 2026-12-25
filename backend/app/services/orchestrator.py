@@ -270,7 +270,7 @@ class QueryOrchestrator:
         asks_columns = "column" in q_lower
         asks_count = any(w in q_lower for w in ["how many", "count", "total", "number"])
         if asks_rows and asks_columns and asks_count:
-            ans = f"The dataset '{active_dataset.display_name}' contains {ds_table.row_count:,} rows and {len(col_list)} columns: {', '.join([c['name'] for c in col_list])}."
+            ans = f"'{active_dataset.display_name}' has {ds_table.row_count:,} rows and {len(col_list)} columns."
             asst_msg = Message(
                 conversation_id=conversation_id,
                 role="assistant",
@@ -302,15 +302,20 @@ class QueryOrchestrator:
         asks_col_list = bool(
             re.search(r"^\s*(?:show|list|get|what\s+are|display|give\s+me)?\s*(?:the|all)?\s*(?:column\s+names?|columns?|fields?|schema|headers?)\s*\??\s*$", q_lower)
         )
-        if asks_col_list or asks_col_count:
+        if asks_col_count:
+            col_cnt = len(columns_meta)
+            ans = f"'{active_dataset.display_name}' has {col_cnt} columns."
+            rows = [["Columns", col_cnt]]
+            out_cols = ["metric", "value"]
+        elif asks_col_list:
             rows = [
                 [col.column_name, col.database_type, (col.profile_json or {}).get("null_count", 0)]
                 for col in columns_meta
             ]
             col_names = [col.column_name for col in columns_meta]
-            ans = (
-                f"'{active_dataset.display_name}' has {len(col_names)} columns: {', '.join(col_names)}."
-            )
+            ans = f"'{active_dataset.display_name}' has {len(col_names)} columns: {', '.join(col_names)}."
+            out_cols = ["column_name", "type", "missing_count"]
+        if asks_col_list or asks_col_count:
             asst_msg = Message(
                 conversation_id=conversation_id,
                 role="assistant",
@@ -318,7 +323,7 @@ class QueryOrchestrator:
                 metadata_json={
                     "dataset_id": str(active_dataset.id),
                     "table_name": table_name,
-                    "columns": ["column_name", "type", "missing_count"],
+                    "columns": out_cols,
                     "rows": rows,
                     "row_count": len(rows),
                     "status": "success",
@@ -333,7 +338,7 @@ class QueryOrchestrator:
                 "message_id": asst_msg.id,
                 "answer": ans,
                 "sql": None,
-                "columns": ["column_name", "type", "missing_count"],
+                "columns": out_cols,
                 "rows": rows,
                 "row_count": len(rows),
                 "visualization": None,

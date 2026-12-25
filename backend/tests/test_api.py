@@ -281,6 +281,9 @@ def test_column_names_fast_path():
         count_data = count_res.json()
         assert count_data["status"] == "success"
         assert "3 columns" in count_data["answer"]
+        assert "leetcode_link" not in count_data["answer"]
+        assert count_data["columns"] == ["metric", "value"]
+        assert count_data["rows"] == [["Columns", 3]]
     finally:
         client.delete(f"/api/v1/conversations/{conv_id}")
         client.delete(f"/api/v1/datasets/{ds_id}")
