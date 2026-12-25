@@ -358,7 +358,7 @@ class SQLGenerator:
                         ],
                         response_format={"type": "json_object"},
                         temperature=0.0,
-                        max_tokens=600,
+                        max_tokens=2048,
                         timeout=15
                     )
 
@@ -486,7 +486,7 @@ class SQLGenerator:
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.0,
-                max_tokens=600,
+                max_tokens=2048,
                 timeout=15
             )
             content = response.choices[0].message.content
