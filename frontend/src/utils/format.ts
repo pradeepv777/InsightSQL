@@ -4,7 +4,10 @@ export function formatTableAsTsv(columns: string[], rows: any[][]): string {
     row
       .map((cell) => {
         if (cell === null || cell === undefined) return '';
-        const str = String(cell);
+        let str = String(cell);
+        if (/^[=+\-@\t\r]/.test(str)) {
+          str = `'${str}`;
+        }
         if (str.includes('\t') || str.includes('\n') || str.includes('"')) {
           return `"${str.replace(/"/g, '""')}"`;
         }

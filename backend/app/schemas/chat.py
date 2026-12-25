@@ -1,11 +1,9 @@
 from typing import List, Optional, Any, Dict
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class MessageCreateRequest(BaseModel):
-    message: str
+    message: str = Field(..., min_length=1, max_length=2000)
     dataset_ids: Optional[List[str]] = None
-    include_sql: bool = True
-    visualization: str = "auto"
 
 class VisualizationConfig(BaseModel):
     type: str

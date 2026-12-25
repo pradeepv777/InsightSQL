@@ -14,6 +14,7 @@ Rules:
 2. Never produce INSERT, UPDATE, DELETE, DROP, ALTER, TRUNCATE, or administration commands.
 3. Use the exact internal table name and column names provided in the schema context.
    - When the user refers to "table", "the table", "data", "dataset", or has a typo like "tablw", ALWAYS map it to the active table name provided in the schema. Do NOT ask for clarification if there is an available table.
+   - For text filters, always compare case-insensitively with LOWER(col) = LOWER('val') or LOWER(col) LIKE LOWER('%val%').
 4. If the question is truly ambiguous (such as an undefined quarter or missing business metric not in the dataset), return status: "clarification_needed" with a polite clarification_question and explanation.
 5. Clarification Affirmation & Confirmation:
    - If the previous assistant message asked for clarification (such as confirming a table name or column), and the user responds with an affirmative confirmation (e.g., "yes", "correct", "yes it is correct", "yeah", "confirm", "ok", "sure", "do it", or confirms/quotes the table name):
@@ -34,7 +35,7 @@ Rules:
 {
   "status": "query" | "clarification_needed",
   "sql": "SELECT ...",
-  "explanation": "Brief description of the query calculation",
+  "explanation": "One short, friendly, conversational sentence directly answering the user (e.g., 'Here is the average salary by department.' — never 3rd-person docstrings like 'Returns...' or 'Calculates...', and never mention internal ds_tbl_* table names)",
   "clarification_question": null or "Question text"
 }
 """
@@ -87,6 +88,37 @@ def _round_avg(column: str) -> str:
     if settings.SQL_DIALECT == "sqlite":
         return f'ROUND(AVG("{column}"), 2)'
     return f'ROUND(AVG("{column}")::numeric, 2)'
+
+
+def _build_llm_client(llm_key: str):
+    """Returns (provider, OpenAI-compatible client) for Groq or OpenAI."""
+    from openai import OpenAI
+
+    provider = settings.LLM_PROVIDER.lower() if settings.LLM_PROVIDER else "openai"
+    if llm_key.startswith("gsk_") or provider == "groq":
+        return "groq", OpenAI(api_key=llm_key, base_url="https://api.groq.com/openai/v1")
+    return provider, OpenAI(api_key=llm_key)
+
+
+def _sql_quote(value: str) -> str:
+    """Escapes single quotes for safe embedding inside a SQL string literal."""
+    return value.replace("'", "''")
+
+
+def _format_schema_desc(table_name: str, columns: List[Dict[str, Any]]) -> str:
+    include_profiles = len(columns) <= 30
+    lines = []
+    for c in columns:
+        extras = []
+        if include_profiles:
+            if c.get("unique_count") is not None:
+                extras.append(f"{c['unique_count']} unique")
+            samples = c.get("samples") or []
+            if samples:
+                extras.append("e.g. " + ", ".join(repr(str(s)[:30]) for s in samples[:3]))
+        suffix = f"; {'; '.join(extras)}" if extras else ""
+        lines.append(f"- {c['name']} ({c['type']}{suffix})")
+    return f"Table: {table_name}\nColumns:\n" + "\n".join(lines)
 
 
 def _transform_sql_to_only_column(sql: str, target_col: str) -> Optional[str]:
@@ -266,11 +298,16 @@ class SQLGenerator:
         # 3. Check if LLM API is available and configured
         llm_key = settings.LLM_API_KEY
         
-        # Ensure columns is a normalized list of dicts with 'name' and 'type'
+        # Ensure columns is a normalized list of dicts with 'name' and 'type' (preserving profile metadata)
         normalized_cols = []
         for c in (columns or []):
             if isinstance(c, dict):
-                normalized_cols.append({"name": str(c.get("name", "")), "type": str(c.get("type", "text"))})
+                normalized_cols.append({
+                    "name": str(c.get("name", "")),
+                    "type": str(c.get("type", "text")),
+                    "unique_count": c.get("unique_count"),
+                    "samples": c.get("samples"),
+                })
             elif isinstance(c, str):
                 parts = c.split(None, 1)
                 normalized_cols.append({"name": parts[0], "type": parts[1] if len(parts) > 1 else "text"})
@@ -278,12 +315,7 @@ class SQLGenerator:
                 normalized_cols.append({"name": str(c), "type": "text"})
         columns = normalized_cols
 
-        if schema_override:
-            schema_desc = schema_override
-        else:
-            schema_desc = f"Table: {table_name}\nColumns:\n" + "\n".join(
-                [f"- {c['name']} ({c['type']})" for c in columns]
-            )
+        schema_desc = schema_override or _format_schema_desc(table_name, columns)
         context_str = "\n".join(retrieved_context or [])
         
         history_lines = []
@@ -305,9 +337,7 @@ class SQLGenerator:
         }
 
         if llm_key and llm_key.strip():
-            provider = settings.LLM_PROVIDER.lower() if settings.LLM_PROVIDER else "openai"
-            if llm_key.startswith("gsk_") or provider == "groq":
-                provider = "groq"
+            provider, client = _build_llm_client(llm_key)
 
             model_name = settings.LLM_MODEL or "openai/gpt-oss-20b"
             models_to_try = [model_name]
@@ -316,18 +346,6 @@ class SQLGenerator:
                     models_to_try.append("openai/gpt-oss-20b")
                 elif "20b" in model_name and "openai/gpt-oss-120b" not in models_to_try:
                     models_to_try.append("openai/gpt-oss-120b")
-
-            client = None
-            if provider == "groq":
-                try:
-                    from groq import Groq
-                    client = Groq(api_key=llm_key)
-                except ImportError:
-                    from openai import OpenAI
-                    client = OpenAI(api_key=llm_key, base_url="https://api.groq.com/openai/v1")
-            else:
-                from openai import OpenAI
-                client = OpenAI(api_key=llm_key)
 
             last_error = None
             for current_model in models_to_try:
@@ -339,7 +357,9 @@ class SQLGenerator:
                             {"role": "user", "content": user_prompt}
                         ],
                         response_format={"type": "json_object"},
-                        temperature=0.0
+                        temperature=0.0,
+                        max_tokens=600,
+                        timeout=15
                     )
 
                     content = response.choices[0].message.content
@@ -426,21 +446,21 @@ class SQLGenerator:
                 "diagnostics": {"mode": "execution_repair", "fresh_response": False}
             }
 
-        # Normalize columns for the schema description
+        # Normalize columns for the schema description (preserving profile metadata)
         normalized_cols = []
         for c in (columns or []):
             if isinstance(c, dict):
-                normalized_cols.append({"name": str(c.get("name", "")), "type": str(c.get("type", "text"))})
+                normalized_cols.append({
+                    "name": str(c.get("name", "")),
+                    "type": str(c.get("type", "text")),
+                    "unique_count": c.get("unique_count"),
+                    "samples": c.get("samples"),
+                })
             else:
                 normalized_cols.append({"name": str(c), "type": "text"})
         columns = normalized_cols
 
-        if schema_override:
-            schema_desc = schema_override
-        else:
-            schema_desc = f"Table: {table_name}\nColumns:\n" + "\n".join(
-                [f"- {c['name']} ({c['type']})" for c in columns]
-            )
+        schema_desc = schema_override or _format_schema_desc(table_name, columns)
         history_lines = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in (conversation_context or [])]
         history_str = "\n".join(history_lines)
 
@@ -453,24 +473,10 @@ class SQLGenerator:
             f"Return the corrected query as JSON."
         )
 
-        provider = settings.LLM_PROVIDER.lower() if settings.LLM_PROVIDER else "openai"
-        if llm_key.startswith("gsk_") or provider == "groq":
-            provider = "groq"
-
+        provider, client = _build_llm_client(llm_key)
         model_name = settings.LLM_MODEL or "openai/gpt-oss-120b"
 
         try:
-            if provider == "groq":
-                try:
-                    from groq import Groq
-                    client = Groq(api_key=llm_key)
-                except ImportError:
-                    from openai import OpenAI
-                    client = OpenAI(api_key=llm_key, base_url="https://api.groq.com/openai/v1")
-            else:
-                from openai import OpenAI
-                client = OpenAI(api_key=llm_key)
-
             response = client.chat.completions.create(
                 model=model_name,
                 messages=[
@@ -478,7 +484,9 @@ class SQLGenerator:
                     {"role": "user", "content": repair_prompt}
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.0
+                temperature=0.0,
+                max_tokens=600,
+                timeout=15
             )
             content = response.choices[0].message.content
             result = json.loads(content)
@@ -657,7 +665,7 @@ class SQLGenerator:
             filter_val = q.replace("now only show", "").replace("only show", "").replace("filter to", "").replace("filter by", "").strip().strip(".'\"")
             city_col = find_col(["city", "location", "place", "region", "state", "department"])
             if city_col:
-                sql = f'SELECT * FROM "{table_name}" WHERE LOWER("{city_col}") = \'{filter_val.lower()}\' LIMIT 50;'
+                sql = f'SELECT * FROM "{table_name}" WHERE LOWER("{city_col}") = \'{_sql_quote(filter_val.lower())}\' LIMIT 50;'
                 return {
                     "status": "query",
                     "sql": sql,
@@ -814,7 +822,7 @@ class SQLGenerator:
             if loc_val and loc_val.lower() not in ["all", "table", "data", "dataset", "column", "columns"]:
                 city_col = find_col(["city", "location", "place", "region", "state", "department"])
                 if city_col:
-                    sql = f'SELECT * FROM "{table_name}" WHERE LOWER("{city_col}") = \'{loc_val.lower()}\' LIMIT 50;'
+                    sql = f'SELECT * FROM "{table_name}" WHERE LOWER("{city_col}") = \'{_sql_quote(loc_val.lower())}\' LIMIT 50;'
                     return {
                         "status": "query",
                         "sql": sql,
@@ -850,10 +858,17 @@ class SQLGenerator:
                     "clarification_question": None
                 }
 
-        # Default preview query
+        # Default: preview only if the user asked to see/preview rows; otherwise ask cleanly
+        if any(w in q for w in ["preview", "sample", "first", "show rows", "show data", "show table"]):
+            return {
+                "status": "query",
+                "sql": f'SELECT * FROM "{table_name}" LIMIT 25;',
+                "explanation": "Here is a preview of your dataset.",
+                "clarification_question": None
+            }
         return {
-            "status": "query",
-            "sql": f'SELECT * FROM "{table_name}" LIMIT 25;',
-            "explanation": "Retrieved initial preview records from dataset.",
-            "clarification_question": None
+            "status": "clarification_needed",
+            "sql": None,
+            "explanation": "I couldn't interpret that request right now while the AI model is unavailable.",
+            "clarification_question": "Try asking for row/column counts, column names, averages, top values, or try again in a moment."
         }

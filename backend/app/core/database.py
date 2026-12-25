@@ -1,8 +1,10 @@
 import os
+import time
 from typing import Generator
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from app.core.config import settings
+from app.core.logging import logger
 
 db_url = settings.DATABASE_URL
 is_sqlite = db_url.startswith("sqlite")
@@ -58,6 +60,27 @@ if readonly_is_sqlite:
         cursor.execute("PRAGMA query_only=ON")
         cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
+
+    @event.listens_for(query_engine, "before_cursor_execute")
+    def _sqlite_set_timeout(conn, _cursor, _statement, _parameters, _context, _executemany):
+        deadline = time.monotonic() + (settings.QUERY_TIMEOUT_MS / 1000.0)
+        raw = conn.connection.dbapi_connection
+        raw.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+
+    @event.listens_for(query_engine, "after_cursor_execute")
+    def _sqlite_clear_timeout(conn, _cursor, _statement, _parameters, _context, _executemany):
+        conn.connection.dbapi_connection.set_progress_handler(None, 0)
+
+    @event.listens_for(query_engine, "handle_error")
+    def _sqlite_clear_timeout_on_error(exception_context):
+        if exception_context.connection is not None:
+            raw = exception_context.connection.connection.dbapi_connection
+            if raw is not None:
+                raw.set_progress_handler(None, 0)
+elif not settings.READONLY_DATABASE_URL:
+    logger.warning(
+        "READONLY_DATABASE_URL is not set; query_engine is reusing DATABASE_URL credentials."
+    )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

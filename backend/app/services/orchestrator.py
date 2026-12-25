@@ -37,7 +37,7 @@ def _format_cell_value(val: Any, col_name: str = "") -> str:
     try:
         num = float(val)
         col = col_name.lower()
-        if any(k in col for k in ["income", "salary", "amount", "price", "revenue", "cost"]):
+        if any(k in col for k in ["income", "salary", "amount", "price", "revenue", "cost"]) or col in _PERCENTAGE_RATE_EXCLUSIONS:
             return f"${num:,.2f}"
         if num.is_integer() and any(k in col for k in ["count", "total", "rows", "occurrences"]):
             return f"{int(num):,}"
@@ -72,7 +72,8 @@ class QueryOrchestrator:
         db: Session,
         conversation_id: str,
         question: str,
-        dataset_ids: Optional[List[str]] = None
+        dataset_ids: Optional[List[str]] = None,
+        owner_id: str = "default_user"
     ) -> Dict[str, Any]:
         request_id = str(uuid.uuid4())
         start_time = time.time()
@@ -101,9 +102,9 @@ class QueryOrchestrator:
         }
         
         # 1. Ensure conversation exists (creates an isolated thread if not already created)
-        conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        conv = db.query(Conversation).filter(Conversation.id == conversation_id, Conversation.owner_id == owner_id).first()
         if not conv:
-            conv = Conversation(id=conversation_id, title="Data Analysis")
+            conv = Conversation(id=conversation_id, owner_id=owner_id, title="Data Analysis")
             db.add(conv)
             db.commit()
 
@@ -116,11 +117,15 @@ class QueryOrchestrator:
         db.add(user_msg)
         db.commit()
 
-        # 3. Resolve active dataset via 4-tier fallback hierarchy:
+        # 3. Resolve active dataset strictly within caller's owner_id:
         #    Tier A: Explicit dataset_ids passed by caller/frontend
         active_dataset = None
         if dataset_ids and len(dataset_ids) > 0:
-            active_dataset = db.query(Dataset).filter(Dataset.id.in_(dataset_ids), Dataset.status == "ready").first()
+            active_dataset = db.query(Dataset).filter(
+                Dataset.id.in_(dataset_ids),
+                Dataset.owner_id == owner_id,
+                Dataset.status == "ready"
+            ).first()
 
         #    Tier B: Conversational memory — inherit dataset from the preceding turn in this conversation
         if not active_dataset:
@@ -131,7 +136,11 @@ class QueryOrchestrator:
             if last_msg_with_ds and isinstance(last_msg_with_ds.metadata_json, dict):
                 prev_ds_id = last_msg_with_ds.metadata_json.get("dataset_id")
                 if prev_ds_id:
-                    active_dataset = db.query(Dataset).filter(Dataset.id == prev_ds_id, Dataset.status == "ready").first()
+                    active_dataset = db.query(Dataset).filter(
+                        Dataset.id == prev_ds_id,
+                        Dataset.owner_id == owner_id,
+                        Dataset.status == "ready"
+                    ).first()
 
         #    Tier C: Recent QueryRun history — inspect the table name executed in the last successful query
         if not active_dataset:
@@ -140,7 +149,7 @@ class QueryOrchestrator:
                 QueryRun.status == "success"
             ).order_by(QueryRun.created_at.desc()).first()
             if last_qr and last_qr.generated_sql:
-                for ds in db.query(Dataset).filter(Dataset.status == "ready").order_by(Dataset.created_at.desc()).all():
+                for ds in db.query(Dataset).filter(Dataset.owner_id == owner_id, Dataset.status == "ready").order_by(Dataset.created_at.desc()).all():
                     for t in ds.tables:
                         if t.table_name.lower() in last_qr.generated_sql.lower():
                             active_dataset = ds
@@ -148,9 +157,9 @@ class QueryOrchestrator:
                     if active_dataset:
                         break
 
-        #    Tier D: Schema lexical matching — score ready datasets by column name occurrences in the user prompt
+        #    Tier D: Schema lexical matching — score caller's ready datasets by column name occurrences in the user prompt
         if not active_dataset:
-            all_ready = db.query(Dataset).filter(Dataset.status == "ready").order_by(Dataset.created_at.desc()).all()
+            all_ready = db.query(Dataset).filter(Dataset.owner_id == owner_id, Dataset.status == "ready").order_by(Dataset.created_at.desc()).all()
             if all_ready:
                 best_dataset = None
                 best_match_count = 0
@@ -168,9 +177,9 @@ class QueryOrchestrator:
                 if best_dataset and best_match_count >= 2:
                     active_dataset = best_dataset
 
-        #    Tier E: Default to the most recently uploaded ready dataset
+        #    Tier E: Default to the caller's most recently uploaded ready dataset
         if not active_dataset:
-            active_dataset = db.query(Dataset).filter(Dataset.status == "ready").order_by(Dataset.created_at.desc()).first()
+            active_dataset = db.query(Dataset).filter(Dataset.owner_id == owner_id, Dataset.status == "ready").order_by(Dataset.created_at.desc()).first()
 
         if not active_dataset:
             ans = "No dataset is currently uploaded. Please upload a CSV, Excel, Parquet, or JSON file first."
@@ -231,13 +240,28 @@ class QueryOrchestrator:
                 c_lines = [f"- {c.column_name} ({c.database_type})" for c in dt_cols]
                 schema_blocks.append(f"Table: {dt.table_name}\nColumns:\n" + "\n".join(c_lines))
                 for c in dt_cols:
-                    col_list.append({"name": c.column_name, "type": c.database_type, "table": dt.table_name})
+                    prof = c.profile_json or {}
+                    col_list.append({
+                        "name": c.column_name,
+                        "type": c.database_type,
+                        "table": dt.table_name,
+                        "unique_count": prof.get("unique_count"),
+                        "samples": prof.get("sample_values", [])[:3],
+                    })
             multi_table_schema = "\n\n".join(schema_blocks)
             columns_meta = db.query(ColumnMetadata).filter(ColumnMetadata.dataset_table_id == ds_table.id).all()
         else:
             allowed_tables = {table_name}
             columns_meta = db.query(ColumnMetadata).filter(ColumnMetadata.dataset_table_id == ds_table.id).all()
-            col_list = [{"name": c.column_name, "type": c.database_type} for c in columns_meta]
+            col_list = [
+                {
+                    "name": c.column_name,
+                    "type": c.database_type,
+                    "unique_count": (c.profile_json or {}).get("unique_count"),
+                    "samples": (c.profile_json or {}).get("sample_values", [])[:3],
+                }
+                for c in columns_meta
+            ]
             multi_table_schema = None
 
         # 4. Fast-Path Optimization: Check for direct metadata profile questions.
@@ -265,6 +289,53 @@ class QueryOrchestrator:
                 "columns": ["metric", "value"],
                 "rows": [["Rows", ds_table.row_count], ["Columns", len(col_list)]],
                 "row_count": 2,
+                "visualization": None,
+                "status": "success",
+                "clarification_question": None,
+                "warnings": []
+            }
+
+        # Fast-Path: Column count / column names / schema listing
+        asks_col_count = bool(
+            re.search(r"^\s*(?:how\s+many|what\s+is\s+the|total|number\s+of|count|get|show)?\s*(?:the|all)?\s*(?:column\s+count|columns?\s+count|count\s+of\s+columns?|number\s+of\s+columns?|columns?|fields?)\s*\??\s*$", q_lower)
+        ) and any(w in q_lower for w in ["count", "how many", "number of", "total"])
+        asks_col_list = bool(
+            re.search(r"^\s*(?:show|list|get|what\s+are|display|give\s+me)?\s*(?:the|all)?\s*(?:column\s+names?|columns?|fields?|schema|headers?)\s*\??\s*$", q_lower)
+        )
+        if asks_col_list or asks_col_count:
+            rows = [
+                [col.column_name, col.database_type, (col.profile_json or {}).get("null_count", 0)]
+                for col in columns_meta
+            ]
+            col_names = [col.column_name for col in columns_meta]
+            ans = (
+                f"'{active_dataset.display_name}' has {len(col_names)} columns: {', '.join(col_names)}."
+            )
+            asst_msg = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=ans,
+                metadata_json={
+                    "dataset_id": str(active_dataset.id),
+                    "table_name": table_name,
+                    "columns": ["column_name", "type", "missing_count"],
+                    "rows": rows,
+                    "row_count": len(rows),
+                    "status": "success",
+                }
+            )
+            db.add(asst_msg)
+            db.commit()
+            diag["final_status"] = "success"
+            diag["execution_status"] = "metadata_lookup"
+            log_diagnostic_event(diag)
+            return {
+                "message_id": asst_msg.id,
+                "answer": ans,
+                "sql": None,
+                "columns": ["column_name", "type", "missing_count"],
+                "rows": rows,
+                "row_count": len(rows),
                 "visualization": None,
                 "status": "success",
                 "clarification_question": None,
@@ -389,10 +460,13 @@ class QueryOrchestrator:
         # 8a. Clarification Guardrail: If query is genuinely ambiguous (e.g. unspecified fiscal quarter),
         #     ask user politely rather than guessing and returning misleading analytical numbers.
         if sql_plan.get("status") == "clarification_needed":
-            explanation = sql_plan.get("explanation") or "Clarification is needed before running this query."
+            explanation = sql_plan.get("explanation") or "I need a bit more detail before running that query."
             clarification = sql_plan.get("clarification_question") or explanation
-            if clarification and clarification.lower() not in explanation.lower():
-                full_content = f"{explanation}\nClarification Required: {clarification}"
+            # The UI already renders clarification_question in a dedicated banner.
+            avail_names = [c["name"] for c in col_list[:15]]
+            if avail_names and "column" in clarification.lower() and avail_names[0].lower() not in explanation.lower():
+                suffix = ", ..." if len(col_list) > 15 else ""
+                full_content = f"{explanation}\nAvailable columns: {', '.join(avail_names)}{suffix}."
             else:
                 full_content = explanation
             ans = full_content
@@ -576,25 +650,27 @@ class QueryOrchestrator:
         except Exception as e:
             exec_ms = int((time.time() - exec_start) * 1000)
             err_msg = str(e)
-            diag["execution_status"] = "failed"
+            is_timeout = "timeout" in err_msg.lower() or "interrupted" in err_msg.lower() or "canceling statement" in err_msg.lower()
+            diag["execution_status"] = "timeout" if is_timeout else "failed"
             diag["execution_ms"] = exec_ms
+            diag["execution_error_detail"] = err_msg[:500]
             if diag.get("execution_repair_attempted"):
                 diag["execution_attempts"] = 2
                 diag["error_category"] = "EXECUTION_ERROR_AFTER_REPAIR"
             diag["final_status"] = "failed"
             log_diagnostic_event(diag)
-            ans = f"Query execution failed: {err_msg}"
+            public_msg = "Query timed out before completing." if is_timeout else "Query failed due to a SQL execution error."
             asst_msg = Message(
                 conversation_id=conversation_id,
                 role="assistant",
-                content=ans,
+                content=public_msg,
                 metadata_json={"dataset_id": str(active_dataset.id), "table_name": table_name}
             )
             q_run = QueryRun(
                 conversation_id=conversation_id,
                 question=question,
                 generated_sql=current_sql,
-                status="failed",
+                status="timeout" if is_timeout else "failed",
                 execution_ms=exec_ms,
                 error_category=diag.get("error_category", "EXECUTION_ERROR")
             )
@@ -603,7 +679,7 @@ class QueryOrchestrator:
             db.commit()
             return {
                 "message_id": asst_msg.id,
-                "answer": ans,
+                "answer": public_msg,
                 "sql": validated_sql,
                 "columns": [],
                 "rows": [],
@@ -611,7 +687,7 @@ class QueryOrchestrator:
                 "visualization": None,
                 "status": "failed",
                 "clarification_question": None,
-                "warnings": [err_msg]
+                "warnings": [public_msg]
             }
 
         # 11. Format natural language answer grounded in database execution results
@@ -632,35 +708,36 @@ class QueryOrchestrator:
             visualization = None
 
         elif row_cnt == 0:
-            summary = f"{explanation} The query completed successfully, but returned 0 rows."
+            lead = (explanation or "I checked your data").strip().rstrip(".")
+            summary = f"{lead}, but no matching rows were found."
 
         elif row_cnt == 1:
             col_name = cols[0].lower()
             fmt = _format_cell_value(formatted_rows[0][0], cols[0])
             if len(cols) == 1:
-                noun = "employee" if fmt.strip() == "1" else "employees"
+                noun = "record" if fmt.strip() == "1" else "records"
                 if "attrit" in col_name:
-                    summary = f"{fmt} {noun} left the company (attrition = 'Yes')."
+                    summary = f"{fmt} {noun} matched attrition = 'Yes'."
                 elif "employee" in col_name:
                     summary = f"There are {fmt} {noun} in this dataset."
                 elif any(k in col_name for k in ["count", "total", "rows", "matching"]):
-                    summary = f"{cols[0].replace('_', ' ').capitalize()}: {fmt}."
+                    summary = f"{cols[0].replace('_', ' ').capitalize()} is {fmt}."
                 else:
-                    summary = f"{explanation} Result: {fmt}."
+                    lead = (explanation or "Here's the result").strip()
+                    if not lead.endswith((".", "!", "?")):
+                        lead += "."
+                    summary = f"{lead} The value is {fmt}."
             else:
-                # A single record is best explained by its actual field values.
-                # The old rate-chart branch used to hijack this case and print
-                # e.g. "- 20: 1362% with monthlyincome: $1,009.00".
-                lead = (explanation or "Query result").strip()
+                lead = (explanation or "Here's what I found").strip()
                 if not lead.endswith((".", "!", "?")):
                     lead += "."
                 fields = [
                     f"{cols[i].replace('_', ' ')}: {_format_cell_value(formatted_rows[0][i], cols[i])}"
                     for i in range(min(len(cols), 6))
                 ]
-                summary = f"{lead} {'; '.join(fields)}."
+                summary = f"{lead}\n" + "\n".join(f"- {f}" for f in fields)
                 if len(cols) > 6:
-                    summary += f" Plus {len(cols) - 6} more fields in the table below."
+                    summary += f"\n(Plus {len(cols) - 6} more fields in the table below.)"
 
         elif row_cnt > 1 and any(_is_percentage_column(c) for c in cols):
             rate_col = next(c for c in cols if _is_percentage_column(c))
@@ -673,7 +750,7 @@ class QueryOrchestrator:
             for r in formatted_rows[:5]:
                 base = f"- {r[0]}: {_format_cell_value(r[rate_idx], rate_col)}%"
                 if tot_idx is not None and cnt_idx is not None:
-                    base += f" ({r[cnt_idx]} of {r[tot_idx]} employees)"
+                    base += f" ({r[cnt_idx]} of {r[tot_idx]} records)"
                 if metric_idx is not None:
                     base += f" with {cols[metric_idx].replace('_', ' ')}: {_format_cell_value(r[metric_idx], cols[metric_idx])}"
                 lines.append(base)
@@ -684,8 +761,11 @@ class QueryOrchestrator:
                 visualization = {"type": "bar", "x": cols[0], "y": rate_col}
 
         elif row_cnt <= 5 and len(cols) == 2:
-            items = [f"{r[0]}: {_format_cell_value(r[1], cols[1])}" for r in formatted_rows]
-            summary = f"{explanation} Found: {', '.join(items)}."
+            lead = (explanation or "Here's what I found").strip()
+            if not lead.endswith((".", "!", "?")):
+                lead += "."
+            items = [f"- {r[0]}: {_format_cell_value(r[1], cols[1])}" for r in formatted_rows]
+            summary = f"{lead}\n" + "\n".join(items)
             try:
                 float(formatted_rows[0][1])
                 visualization = {
@@ -707,9 +787,13 @@ class QueryOrchestrator:
             )
             lines = [f"{explanation}"]
             for r in formatted_rows[:5]:
-                detail_indices = [i for i in range(len(cols)) if i != heading_idx][:5]
+                non_null_indices = [
+                    i for i in range(len(cols))
+                    if i != heading_idx and r[i] is not None and str(r[i]).strip() != ""
+                ]
+                detail_indices = (non_null_indices or [i for i in range(len(cols)) if i != heading_idx])[:5]
                 details = "; ".join(
-                    f"{cols[i].replace('_', ' ')}: {_format_cell_value(r[i], cols[i])}"
+                    f"{cols[i].replace('_', ' ').strip()}: {_format_cell_value(r[i], cols[i])}"
                     for i in detail_indices
                 )
                 if heading_idx is not None:
@@ -778,7 +862,8 @@ class QueryOrchestrator:
         #     - Message: Appends assistant response and metadata (SQL, row count, execution_ms).
         #     - QueryRun: Independent audit record of every generated query with execution time and status.
         #     - Telemetry: Emits sanitized JSON diagnostic events (credentials redacted).
-        safe_content = summary or "Executed analytical query."
+        safe_content = (summary or "Here are your query results.").replace(table_name, active_dataset.display_name)
+        warnings = [degradation_warning] if degradation_warning else []
         asst_msg = Message(
             conversation_id=conversation_id,
             role="assistant",
@@ -787,7 +872,14 @@ class QueryOrchestrator:
                 "sql": validated_sql,
                 "dataset_id": str(active_dataset.id),
                 "table_name": table_name,
+                "columns": cols,
+                # shortcut: persist first 100 rows to keep message history small on reload
+                "rows": formatted_rows[:100],
                 "row_count": row_cnt,
+                "sections": sections,
+                "visualization": visualization,
+                "status": "success",
+                "warnings": warnings,
                 "execution_ms": exec_ms
             }
         )
@@ -816,5 +908,5 @@ class QueryOrchestrator:
             "visualization": visualization,
             "status": "success",
             "clarification_question": None,
-            "warnings": [degradation_warning] if degradation_warning else []
+            "warnings": warnings
         }

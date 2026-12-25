@@ -72,3 +72,29 @@ def test_ingest_parquet():
         assert dataset.row_count == 3
     finally:
         db.close()
+
+def test_cleanup_expired_data(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.core.config import settings
+    from app.models.models import Conversation
+    from app.services.ingestion import cleanup_expired_data
+
+    db = SessionLocal()
+    monkeypatch.setattr(settings, "DATA_TTL_HOURS", 24.0)
+    try:
+        old_ds = IngestionService.ingest_dataset(db=db, filename="old.csv", content=b"a,b\n1,2\n")
+        old_ds.created_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=25)
+        old_conv = Conversation(title="old", updated_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=25))
+        fresh_conv = Conversation(title="fresh")
+        db.add_all([old_conv, fresh_conv])
+        db.commit()
+
+        removed = cleanup_expired_data(db)
+        assert removed >= 2
+        assert db.query(Dataset).filter(Dataset.id == old_ds.id).first() is None
+        assert db.query(Conversation).filter(Conversation.id == old_conv.id).first() is None
+        assert db.query(Conversation).filter(Conversation.id == fresh_conv.id).first() is not None
+        db.delete(fresh_conv)
+        db.commit()
+    finally:
+        db.close()

@@ -178,7 +178,8 @@ def test_regression_4_sql_validation_failures_and_sanitized_errors(exercise_data
             "DROP TABLE ds_tbl_allowed",
             allowed_tables={"ds_tbl_allowed"}
         )
-    assert "Prohibited SQL keyword" in exc_info.value.message
+    assert exc_info.value.code == "NOT_SELECT_STATEMENT"
+    assert "Only SELECT queries are permitted" in exc_info.value.message
 
     # 4c: Test API error endpoint sanitization
     # Post empty or invalid request to verify HTTP status code and sanitized response

@@ -2,14 +2,18 @@ import os
 import uuid
 import re
 import json
+import zipfile
 from io import BytesIO
 from typing import Dict, Any, List, Optional
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import engine
-from app.models.models import Dataset, DatasetTable, ColumnMetadata, RetrievalDocument
+from app.models.models import Dataset, DatasetTable, ColumnMetadata, RetrievalDocument, Conversation
+from datetime import datetime, timedelta, timezone
 
 # File extensions permitted for automated tabular ingestion
 SUPPORTED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".parquet", ".json"}
@@ -27,6 +31,34 @@ def sanitize_identifier(name: str) -> str:
     if not clean or clean[0].isdigit():
         clean = f"col_{clean}"
     return clean[:63]
+
+def cleanup_expired_data(db: Session) -> int:
+    """Deletes conversations and drops datasets older than DATA_TTL_HOURS."""
+    if settings.DATA_TTL_HOURS <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=settings.DATA_TTL_HOURS)
+    removed = 0
+
+    expired_convs = db.query(Conversation).filter(Conversation.updated_at < cutoff).all()
+    for conv in expired_convs:
+        db.delete(conv)
+        removed += 1
+
+    expired_datasets = db.query(Dataset).filter(Dataset.created_at < cutoff).all()
+    for ds in expired_datasets:
+        # Only auto-expire uploaded datasets (ds_tbl_*), never seeded relational tables
+        if not all(tbl.table_name.startswith("ds_tbl_") for tbl in ds.tables):
+            continue
+        for tbl in ds.tables:
+            with engine.begin() as conn:
+                conn.execute(text(f'DROP TABLE IF EXISTS "{tbl.table_name}"'))
+        db.delete(ds)
+        removed += 1
+
+    if removed:
+        db.commit()
+    return removed
+
 
 def generate_safe_table_name() -> str:
     """
@@ -77,11 +109,6 @@ def map_dtype_to_db(series: pd.Series, dialect: Optional[str] = None) -> str:
             return "TIMESTAMP"
         return "TEXT"
 
-
-def map_dtype_to_postgres(series: pd.Series) -> str:
-    """Backward-compatible PostgreSQL-only alias."""
-    return map_dtype_to_db(series, "postgres")
-
 class IngestionService:
     """
     Automated Data Ingestion & Schema Profiling Service.
@@ -117,24 +144,31 @@ class IngestionService:
                     bio.seek(0)
                     df = pd.read_csv(bio, encoding="latin1", nrows=settings.MAX_IMPORT_ROWS)
             elif ext in [".xlsx", ".xls"]:
+                if ext == ".xlsx":
+                    max_uncompressed = max(settings.MAX_UPLOAD_MB * 10, 50) * 1024 * 1024
+                    with zipfile.ZipFile(bio) as zf:
+                        if sum(info.file_size for info in zf.infolist()) > max_uncompressed:
+                            raise ValueError("Decompressed Excel file exceeds safety limit")
+                    bio.seek(0)
                 df = pd.read_excel(bio, nrows=settings.MAX_IMPORT_ROWS)
             elif ext == ".parquet":
-                df = pd.read_parquet(bio)
-                if len(df) > settings.MAX_IMPORT_ROWS:
-                    df = df.iloc[:settings.MAX_IMPORT_ROWS]
+                pf = pq.ParquetFile(bio)
+                batches = []
+                collected = 0
+                for batch in pf.iter_batches(batch_size=5000):
+                    batches.append(batch)
+                    collected += batch.num_rows
+                    if collected >= settings.MAX_IMPORT_ROWS:
+                        break
+                df = pa.Table.from_batches(batches).slice(0, settings.MAX_IMPORT_ROWS).to_pandas() if batches else pd.DataFrame()
             elif ext == ".json":
                 bio.seek(0)
-                try:
-                    df = pd.read_json(bio)
-                except ValueError:
-                    bio.seek(0)
-                    data = json.load(bio)
-                    if isinstance(data, list):
-                        df = pd.json_normalize(data)
-                    else:
-                        df = pd.json_normalize([data])
-                if len(df) > settings.MAX_IMPORT_ROWS:
-                    df = df.iloc[:settings.MAX_IMPORT_ROWS]
+                data = json.load(bio)
+                if isinstance(data, list):
+                    data = data[:settings.MAX_IMPORT_ROWS]
+                    df = pd.json_normalize(data)
+                else:
+                    df = pd.json_normalize([data])
             else:
                 raise ValueError(f"Unsupported format: {ext}")
         except Exception as e:
@@ -243,11 +277,12 @@ class IngestionService:
             db.commit()
             db.refresh(ds_table)
 
-            # 7. Compute column metrics & profile (cached for fast-path null/cardinality lookups)
+            # 7. Compute column metrics, profile, and RAG column descriptions in one pass
             for col in df.columns:
                 null_count = int(df[col].isnull().sum())
-                unique_count = int(df[col].nunique())
-                sample_vals = [str(v) for v in df[col].dropna().unique()[:5]]
+                unique_vals = df[col].dropna().unique()
+                unique_count = int(len(unique_vals))
+                sample_vals = [str(v) for v in unique_vals[:5]]
                 
                 profile = {
                     "null_count": null_count,
@@ -265,8 +300,24 @@ class IngestionService:
                 )
                 db.add(col_meta)
 
-            # 8. Create Retrieval Documentation documents for RAG grounding
-            # Allows BM25 search in RAGService to surface schema context when generating SQL
+                doc_col = RetrievalDocument(
+                    dataset_id=dataset.id,
+                    document_type="column_description",
+                    content=(
+                        f"Column '{col}' in table '{table_name}' ({disp_name}). "
+                        f"Type: {col_types[col]} ({unique_count} unique). "
+                        f"Sample values: {sample_vals[:3]}"
+                    ),
+                    metadata_json={
+                        "table_name": table_name,
+                        "column_name": col,
+                        "type": col_types[col],
+                        "unique_count": unique_count,
+                    }
+                )
+                db.add(doc_col)
+
+            # 8. Store overall table schema summary document
             schema_summary = f"Table '{table_name}' (named '{disp_name}') has {row_count} rows and columns: " + \
                 ", ".join([f"{c} ({col_types[c]})" for c in df.columns])
                 
@@ -281,19 +332,6 @@ class IngestionService:
                 }
             )
             db.add(doc_table)
-
-            for col in df.columns:
-                doc_col = RetrievalDocument(
-                    dataset_id=dataset.id,
-                    document_type="column_description",
-                    content=f"Column '{col}' in table '{table_name}' ({disp_name}). Type: {col_types[col]}. Sample values: {df[col].dropna().unique()[:3].tolist()}",
-                    metadata_json={
-                        "table_name": table_name,
-                        "column_name": col,
-                        "type": col_types[col]
-                    }
-                )
-                db.add(doc_col)
 
             dataset.status = "ready"
             db.commit()

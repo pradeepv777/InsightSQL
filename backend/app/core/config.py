@@ -10,19 +10,25 @@ class Settings(BaseSettings):
     API_V1_PREFIX: str = "/api/v1"
     
     # Database
-    DATABASE_URL: str = "postgresql+psycopg://postgres:root@localhost:5432/ai_analyst"
+    DATABASE_URL: str = "postgresql+psycopg://postgres@localhost:5432/ai_analyst"
     READONLY_DATABASE_URL: Optional[str] = None
-    
+
+    # Optional API key for authenticating /api/v1 endpoints (except /health)
+    APP_API_KEY: Optional[str] = None
+
     # Model configuration
     LLM_API_KEY: Optional[str] = None
     LLM_MODEL: str = "openai/gpt-oss-20b"
     LLM_PROVIDER: str = "groq"
-    
+
     # Safety and limits
     MAX_UPLOAD_MB: int = 100
     MAX_IMPORT_ROWS: int = 1000000
     QUERY_TIMEOUT_MS: int = 5000
     MAX_RESULT_ROWS: int = 500
+    RATE_LIMIT_CHAT_PER_MIN: int = 20
+    RATE_LIMIT_UPLOAD_PER_MIN: int = 10
+    DATA_TTL_HOURS: float = 6.0
     
     # CORS: accepts a JSON array or a comma-separated list.
     ALLOWED_ORIGINS: Annotated[List[str], NoDecode] = [

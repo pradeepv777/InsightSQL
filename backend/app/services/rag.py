@@ -5,8 +5,9 @@ from app.models.models import RetrievalDocument
 from app.core.config import settings
 
 def simple_tokenize(text: str) -> List[str]:
-    """Extracts lowercase alphanumeric words and column tokens."""
-    return [t.lower() for t in re.findall(r'\b[a-zA-Z0-9_]+\b', text)]
+    """Extracts lowercase alphanumeric tokens, splitting camelCase identifiers."""
+    expanded = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', text)
+    return [t.lower() for t in re.findall(r'\b[a-zA-Z0-9_]+\b', expanded)]
 
 def compute_bm25_score(query_tokens: List[str], doc_tokens: List[str]) -> float:
     """
@@ -46,12 +47,10 @@ class RAGService:
         top_k: int = 5
     ) -> List[Dict[str, Any]]:
         """
-        Retrieves the top-K most relevant schema documentation blocks for the user's question.
-        - Isolation: Filters documents strictly by authorized dataset_ids.
-        - Prioritization: Adds a +0.2 boost for overall table schema summaries so the LLM
-          always receives the primary table structure.
+        Retrieves the top-K most relevant column descriptions and business definitions
+        scoped to the authorized dataset_ids.
         """
-        query_stmt = db.query(RetrievalDocument)
+        query_stmt = db.query(RetrievalDocument).filter(RetrievalDocument.document_type != "table_schema")
         if dataset_ids:
             query_stmt = query_stmt.filter(RetrievalDocument.dataset_id.in_(dataset_ids))
             
@@ -65,11 +64,6 @@ class RAGService:
         for doc in docs:
             doc_tokens = simple_tokenize(doc.content)
             score = compute_bm25_score(query_tokens, doc_tokens)
-            
-            # Boost table schemas so the overall table definition is always prioritized
-            if doc.document_type == "table_schema":
-                score += 0.2
-            
             scored_docs.append((score, doc))
             
         scored_docs.sort(key=lambda x: x[0], reverse=True)
@@ -84,7 +78,7 @@ class RAGService:
                 "metadata": doc.metadata_json,
                 "score": round(score, 4)
             }
-            for score, doc in top_results if score > 0.05 or doc.document_type == "table_schema"
+            for score, doc in top_results if score > 0.05
         ]
 
     @classmethod

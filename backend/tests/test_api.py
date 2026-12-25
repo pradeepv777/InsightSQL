@@ -144,3 +144,144 @@ def test_api_error_cases():
     assert empty_msg.status_code == 400
     client.delete(f"/api/v1/conversations/{c_id}")
 
+def test_preview_rejects_negative_limit():
+    csv_content = b"item,amount\nA,10\nB,20\n"
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_preview_bounds.csv", csv_content, "text/csv")}
+    ).json()["id"]
+    try:
+        assert client.get(f"/api/v1/datasets/{ds_id}/preview?limit=-1").status_code == 422
+        assert client.get(f"/api/v1/datasets/{ds_id}/preview?limit=0").status_code == 422
+    finally:
+        client.delete(f"/api/v1/datasets/{ds_id}")
+
+def test_upload_rejects_oversized_file(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_UPLOAD_MB", 0)
+    res = client.post(
+        "/api/v1/datasets/upload",
+        files={"file": ("big.csv", b"a,b\n1,2\n", "text/csv")}
+    )
+    assert res.status_code == 413
+
+def test_query_results_persist_in_message_history(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_API_KEY", None)
+    csv_content = b"item,amount\nA,10\nB,20\n"
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_persist.csv", csv_content, "text/csv")}
+    ).json()["id"]
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    try:
+        msg_res = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "What is the average amount of all records?", "dataset_ids": [ds_id]}
+        )
+        assert msg_res.status_code == 200
+        sent = msg_res.json()
+        hist = client.get(f"/api/v1/conversations/{conv_id}/messages").json()
+        asst = next(m for m in hist if m["id"] == sent["message_id"])
+        assert asst["metadata"]["columns"] == sent["columns"]
+        assert asst["metadata"]["rows"] == sent["rows"]
+    finally:
+        client.delete(f"/api/v1/conversations/{conv_id}")
+        client.delete(f"/api/v1/datasets/{ds_id}")
+
+def test_app_api_key_enforced(monkeypatch):
+    monkeypatch.setattr(settings, "APP_API_KEY", "test-secret-key")
+    assert client.get("/api/v1/datasets").status_code == 401
+    assert client.get("/api/v1/datasets", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/api/v1/datasets", headers={"X-API-Key": "test-secret-key"}).status_code == 200
+    assert client.get("/api/v1/datasets", headers={"Authorization": "Bearer test-secret-key"}).status_code == 200
+    assert client.get("/api/v1/health").status_code in [200, 503]
+
+def test_message_length_and_rate_limit(monkeypatch):
+    from app.core.security import reset_rate_limits
+    reset_rate_limits()
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    try:
+        too_long = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "a" * 2001}
+        )
+        assert too_long.status_code == 422
+
+        monkeypatch.setattr(settings, "RATE_LIMIT_CHAT_PER_MIN", 1)
+        reset_rate_limits()
+        first = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "   "}
+        )
+        assert first.status_code == 400
+        second = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "   "}
+        )
+        assert second.status_code == 429
+    finally:
+        reset_rate_limits()
+        client.delete(f"/api/v1/conversations/{conv_id}")
+
+def test_owner_isolation_blocks_other_owner_dataset():
+    from app.core.database import SessionLocal
+    from app.services.ingestion import IngestionService
+    from app.services.orchestrator import QueryOrchestrator
+
+    db = SessionLocal()
+    ds = None
+    try:
+        ds = IngestionService.ingest_dataset(
+            db=db,
+            filename="other_owner.csv",
+            content=b"item,amount\nsecret,99\n",
+            owner_id="alice",
+        )
+        res = QueryOrchestrator.process_message(
+            db=db,
+            conversation_id="bob-conv-isolation-test",
+            question="show all rows",
+            dataset_ids=[ds.id],
+            owner_id="bob",
+        )
+        assert res["status"] == "no_dataset"
+    finally:
+        if ds is not None:
+            from app.models.models import Conversation
+            conv = db.query(Conversation).filter(Conversation.id == "bob-conv-isolation-test").first()
+            if conv:
+                db.delete(conv)
+            db.delete(ds)
+            db.commit()
+        db.close()
+
+def test_column_names_fast_path():
+    csv_content = b"question,leetcode_link,difficulty\nTwo Sum,https://example.com,Easy\n"
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_cols.csv", csv_content, "text/csv")}
+    ).json()["id"]
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    try:
+        res = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "column names", "dataset_ids": [ds_id]}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["status"] == "success"
+        assert data["columns"] == ["column_name", "type", "missing_count"]
+        assert [r[0] for r in data["rows"]] == ["question", "leetcode_link", "difficulty"]
+        assert "question, leetcode_link, difficulty" in data["answer"]
+
+        count_res = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "column count", "dataset_ids": [ds_id]}
+        )
+        assert count_res.status_code == 200
+        count_data = count_res.json()
+        assert count_data["status"] == "success"
+        assert "3 columns" in count_data["answer"]
+    finally:
+        client.delete(f"/api/v1/conversations/{conv_id}")
+        client.delete(f"/api/v1/datasets/{ds_id}")
+

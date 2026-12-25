@@ -1,5 +1,4 @@
 from typing import Set
-import re
 import sqlglot
 from sqlglot import exp
 from app.core.config import settings
@@ -8,7 +7,7 @@ from app.core.config import settings
 DISALLOWED_FUNCTIONS = {
     "pg_sleep", "pg_read_file", "pg_read_binary_file", "pg_write_file",
     "pg_write_binary_file", "pg_ls_dir", "pg_stat_file", "query_to_xml",
-    "dblink", "dblink_exec", "current_setting", "set_config"
+    "dblink", "dblink_exec", "current_setting", "set_config", "load_extension"
 }
 
 # PostgreSQL internal schemas prohibited to prevent metadata exfiltration or database enumeration
@@ -20,13 +19,6 @@ DISALLOWED_SCHEMAS = {
 DISALLOWED_TABLES = {
     "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"
 }
-
-# High-risk mutation and administrative keywords checked as an initial regex barrier
-DISALLOWED_KEYWORDS = [
-    "drop ", "delete ", "insert ", "update ", "truncate ", "alter ",
-    "create ", "grant ", "revoke ", "copy ", "vacuum ", "reindex ",
-    "execute ", "call ", "into outfile", "load_file"
-]
 
 class SQLPolicyError(Exception):
     """Raised when a candidate query violates AST security guardrails."""
@@ -66,17 +58,11 @@ class SQLPolicyValidator:
             raise SQLPolicyError("Empty SQL query proposed", "EMPTY_QUERY")
             
         clean_sql = sql.strip().rstrip(";")
-        
-        # 1. Regex check for prohibited mutation keywords (fast-reject barrier)
-        lower_sql = clean_sql.lower()
-        for kw in DISALLOWED_KEYWORDS:
-            if re.search(r'\b' + re.escape(kw.strip()) + r'\b', lower_sql):
-                raise SQLPolicyError(f"Prohibited SQL keyword detected: {kw.strip().upper()}", "DISALLOWED_KEYWORD")
 
-        # 2. Parse using sqlglot with the configured database dialect
+        # 1. Parse using sqlglot with the configured database dialect (AST check avoids false positives on string literals)
         dialect = settings.SQL_DIALECT
         try:
-            expressions = sqlglot.parse(clean_sql, read=dialect)
+            expressions = [e for e in sqlglot.parse(clean_sql, read=dialect) if e is not None]
         except Exception as e:
             raise SQLPolicyError(f"SQL syntax error: {str(e)}", "SYNTAX_ERROR")
 
@@ -89,17 +75,22 @@ class SQLPolicyValidator:
 
         root = expressions[0]
         
-        # 3. Ensure root expression is strictly a SELECT or UNION / CTE wrapping SELECT
+        # 2. Ensure root expression is strictly a SELECT or UNION / CTE wrapping SELECT
         if not isinstance(root, (exp.Select, exp.Union)):
             raise SQLPolicyError("Only SELECT queries are permitted", "NOT_SELECT_STATEMENT")
 
-        # 4. AST traversal for forbidden functions, table access, and schemas
+        # 3. AST traversal for forbidden functions, table access, and schemas
         extracted_tables: Set[str] = set()
+        ctes = {cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)}
         
         for node in root.walk():
-            # Check for disallowed functions (e.g. pg_sleep denial of service or pg_read_file exfiltration)
+            # Check for disallowed functions (both anonymous and typed sqlglot nodes)
             if isinstance(node, exp.Anonymous):
                 func_name = node.name.lower()
+                if func_name in DISALLOWED_FUNCTIONS:
+                    raise SQLPolicyError(f"Prohibited function execution: {func_name}", "DISALLOWED_FUNCTION")
+            elif isinstance(node, exp.Func):
+                func_name = node.sql_name().lower()
                 if func_name in DISALLOWED_FUNCTIONS:
                     raise SQLPolicyError(f"Prohibited function execution: {func_name}", "DISALLOWED_FUNCTION")
             
@@ -113,11 +104,10 @@ class SQLPolicyValidator:
                     raise SQLPolicyError(f"Access to system table or schema '{schema_name or table_name}' is forbidden", "UNAUTHORIZED_SCHEMA")
                 
                 # Ignore internal Common Table Expression (CTE) aliases (e.g. `WITH temp_tbl AS (...)`)
-                ctes = [cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)]
                 if table_name not in ctes:
                     extracted_tables.add(table_name)
 
-        # 5. Check authorized tables against tenant/dataset allowlist
+        # 4. Check authorized tables against tenant/dataset allowlist
         normalized_allowed = {t.lower() for t in allowed_tables}
         for tbl in extracted_tables:
             if tbl not in normalized_allowed:
@@ -126,16 +116,13 @@ class SQLPolicyValidator:
                     "UNAUTHORIZED_TABLE"
                 )
 
-        # 6. Apply row limit (clamps unbounded `SELECT *` to MAX_RESULT_ROWS to prevent out-of-memory crashes)
+        # 5. Apply row limit (clamp anything other than a plain integer <= max_rows)
         limit_exp = root.args.get("limit")
         if limit_exp is None:
             root = root.limit(max_rows)
         else:
-            try:
-                curr_limit = int(str(limit_exp.expression))
-                if curr_limit > max_rows:
-                    root = root.limit(max_rows)
-            except Exception:
-                pass
+            lim_node = limit_exp.expression
+            if not (isinstance(lim_node, exp.Literal) and lim_node.is_int and int(lim_node.this) <= max_rows):
+                root = root.limit(max_rows)
 
         return root.sql(dialect=dialect)
