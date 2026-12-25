@@ -22,6 +22,7 @@ export default function App() {
   const [openSqlId, setOpenSqlId] = useState<string | null>(null);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
   const [isOffline, setIsOffline] = useState<boolean>(() => !navigator.onLine);
+  const [isConversationEnded, setIsConversationEnded] = useState<boolean>(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -140,6 +141,7 @@ export default function App() {
     setMessages([]);
     setInput('');
     setUploadError(null);
+    setIsConversationEnded(false);
     try {
       const res = await apiFetch('/api/v1/conversations', { method: 'POST' });
       if (res.ok) {
@@ -223,6 +225,9 @@ export default function App() {
         warnings: data.warnings || [],
       };
       setMessages((prev) => [...prev, assistantMsg]);
+      if (data.status === 'service_unavailable') {
+        setIsConversationEnded(true);
+      }
     } catch (err: any) {
       setIsOffline(true);
       setMessages((prev) => [
@@ -473,7 +478,7 @@ export default function App() {
             <ChatInput
               input={input}
               isDarkMode={isDarkMode}
-              isLoading={isLoading}
+              isLoading={isLoading || isConversationEnded}
               isUploading={isUploading}
               inputRef={inputRef}
               onChangeInput={setInput}

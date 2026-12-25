@@ -27,7 +27,7 @@ services:
       APP_API_KEY: ${APP_API_KEY:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-20b}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-120b}
       LLM_PROVIDER: ${LLM_PROVIDER:-groq}
       MAX_UPLOAD_MB: 100
       MAX_IMPORT_ROWS: 1000000

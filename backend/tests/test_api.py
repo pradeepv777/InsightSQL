@@ -285,3 +285,40 @@ def test_column_names_fast_path():
         client.delete(f"/api/v1/conversations/{conv_id}")
         client.delete(f"/api/v1/datasets/{ds_id}")
 
+def test_llm_unavailable_ends_conversation_without_leaking_errors(monkeypatch):
+    from app.services import sql_generator
+
+    class _FailingCompletions:
+        def create(self, **kwargs):
+            raise RuntimeError("Error 404: model openai/gpt-oss-120b not available")
+
+    class _FailingChat:
+        completions = _FailingCompletions()
+
+    class _FailingClient:
+        chat = _FailingChat()
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "gsk_fake_key")
+    monkeypatch.setattr(sql_generator, "_build_llm_client", lambda _key: ("groq", _FailingClient()))
+
+    csv_content = b"item,amount\nA,10\nB,20\n"
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_unavail.csv", csv_content, "text/csv")}
+    ).json()["id"]
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    try:
+        res = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "What is the average amount?", "dataset_ids": [ds_id]}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["status"] == "service_unavailable"
+        assert "404" not in data["answer"]
+        assert "gpt-oss" not in data["answer"].lower()
+        assert "ended" in data["answer"].lower()
+    finally:
+        client.delete(f"/api/v1/conversations/{conv_id}")
+        client.delete(f"/api/v1/datasets/{ds_id}")
+

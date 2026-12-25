@@ -18,7 +18,7 @@ class Settings(BaseSettings):
 
     # Model configuration
     LLM_API_KEY: Optional[str] = None
-    LLM_MODEL: str = "openai/gpt-oss-20b"
+    LLM_MODEL: str = "openai/gpt-oss-120b"
     LLM_PROVIDER: str = "groq"
 
     # Safety and limits

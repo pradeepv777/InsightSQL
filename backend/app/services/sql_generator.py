@@ -339,7 +339,7 @@ class SQLGenerator:
         if llm_key and llm_key.strip():
             provider, client = _build_llm_client(llm_key)
 
-            model_name = settings.LLM_MODEL or "openai/gpt-oss-20b"
+            model_name = settings.LLM_MODEL or "openai/gpt-oss-120b"
             models_to_try = [model_name]
             if provider == "groq":
                 if "120b" in model_name and "openai/gpt-oss-20b" not in models_to_try:
@@ -381,22 +381,23 @@ class SQLGenerator:
                     )
 
             logger.warning(
-                "[%s] All LLM models failed. Falling back to dynamic analytical query engine. Error: %s",
-                req_id, str(last_error)
+                "[%s] All LLM models failed (provider=%s, error=%s). Ending conversation cleanly.",
+                req_id, provider, str(last_error)
             )
-            fallback_res = cls._dynamic_analytical_generate(question, table_name, columns, conversation_context)
-            err_msg = f"{type(last_error).__name__}: {str(last_error)}" if last_error else "LLM unavailable"
-            fallback_res["diagnostics"] = {
-                "mode": "dynamic_analytical_fallback",
-                "llm_provider": provider,
-                "llm_model": model_name,
-                "fresh_response": False,
-                "prompt_summary": prompt_summary,
-                "error": err_msg
+            return {
+                "status": "service_unavailable",
+                "sql": None,
+                "explanation": "The AI service is currently unavailable, so this conversation has been ended. Please try again later.",
+                "clarification_question": None,
+                "diagnostics": {
+                    "mode": "llm_unavailable",
+                    "llm_provider": provider,
+                    "llm_model": model_name,
+                    "fresh_response": False,
+                    "prompt_summary": prompt_summary,
+                    "error": f"{type(last_error).__name__}: {str(last_error)}" if last_error else "LLM unavailable",
+                }
             }
-            if fallback_res.get("explanation") == "Retrieved initial preview records from dataset.":
-                fallback_res["explanation"] = f"LLM rate limit reached ({type(last_error).__name__}). Defaulting to initial dataset preview."
-            return fallback_res
 
         # 4. Dynamic Schema-Driven Analytical Query Engine (Local / Offline mode)
         res = cls._dynamic_analytical_generate(question, table_name, columns, conversation_context)

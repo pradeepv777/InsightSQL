@@ -457,7 +457,39 @@ class QueryOrchestrator:
             if diag.get("generation_mode") in fallback_modes else None
         )
 
-        # 8a. Clarification Guardrail: If query is genuinely ambiguous (e.g. unspecified fiscal quarter),
+        # 8a. Service Unavailable Guardrail: Never leak raw model/404 errors — end conversation cleanly
+        if sql_plan.get("status") == "service_unavailable":
+            ans = "The AI service is currently unavailable, so this conversation has been ended. Please try again later."
+            asst_msg = Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=ans,
+                metadata_json={
+                    "dataset_id": str(active_dataset.id),
+                    "table_name": table_name,
+                    "status": "service_unavailable",
+                }
+            )
+            db.add(asst_msg)
+            db.commit()
+            diag["final_status"] = "service_unavailable"
+            diag["execution_status"] = "not_queried"
+            log_diagnostic_event(diag)
+            return {
+                "message_id": asst_msg.id,
+                "answer": ans,
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+                "sections": None,
+                "visualization": None,
+                "status": "service_unavailable",
+                "clarification_question": None,
+                "warnings": []
+            }
+
+        # 8b. Clarification Guardrail: If query is genuinely ambiguous (e.g. unspecified fiscal quarter),
         #     ask user politely rather than guessing and returning misleading analytical numbers.
         if sql_plan.get("status") == "clarification_needed":
             explanation = sql_plan.get("explanation") or "I need a bit more detail before running that query."
