@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import text
@@ -117,10 +117,14 @@ def delete_conversation(conversation_id: str, db: Session = Depends(get_db), own
     db.commit()
 
     if traced_ds_ids:
+        ds_id_expr = Message.metadata_json["dataset_id"].as_string()
         still_used_ds_ids = {
-            m.metadata_json.get("dataset_id")
-            for m in db.query(Message).filter(Message.metadata_json.isnot(None)).all()
-            if isinstance(m.metadata_json, dict) and m.metadata_json.get("dataset_id") in traced_ds_ids
+            row[0]
+            for row in db.query(ds_id_expr)
+            .filter(Message.metadata_json.isnot(None), ds_id_expr.in_(traced_ds_ids))
+            .distinct()
+            .all()
+            if row[0]
         }
         for ds_id in traced_ds_ids - still_used_ds_ids:
             ds = db.query(Dataset).filter(Dataset.id == ds_id, Dataset.owner_id == owner_id).first()

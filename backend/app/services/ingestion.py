@@ -4,7 +4,7 @@ import re
 import json
 import zipfile
 from io import BytesIO
-from typing import Dict, Any, List, Optional
+from typing import Dict, Optional
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -12,7 +12,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import engine
-from app.models.models import Dataset, DatasetTable, ColumnMetadata, RetrievalDocument, Conversation
+from app.core.logging import logger
+from app.models.models import Dataset, DatasetTable, ColumnMetadata, RetrievalDocument, Conversation, Message
 from datetime import datetime, timedelta, timezone
 
 # File extensions permitted for automated tabular ingestion
@@ -43,15 +44,30 @@ def cleanup_expired_data(db: Session) -> int:
     for conv in expired_convs:
         db.delete(conv)
         removed += 1
+    if expired_convs:
+        db.flush()
 
     expired_datasets = db.query(Dataset).filter(Dataset.created_at < cutoff).all()
+    if expired_datasets:
+        expired_ids = [ds.id for ds in expired_datasets]
+        ds_id_expr = Message.metadata_json["dataset_id"].as_string()
+        active_ds_ids = {
+            row[0]
+            for row in db.query(ds_id_expr)
+            .filter(Message.metadata_json.isnot(None), ds_id_expr.in_(expired_ids))
+            .distinct()
+            .all()
+            if row[0]
+        }
+    else:
+        active_ds_ids = set()
+
     for ds in expired_datasets:
-        # Only auto-expire uploaded datasets (ds_tbl_*), never seeded relational tables
-        if not all(tbl.table_name.startswith("ds_tbl_") for tbl in ds.tables):
+        # Only auto-expire uploaded datasets (ds_tbl_*), never seeded relational tables or active chats
+        if ds.id in active_ds_ids or not all(tbl.table_name.startswith("ds_tbl_") for tbl in ds.tables):
             continue
         for tbl in ds.tables:
-            with engine.begin() as conn:
-                conn.execute(text(f'DROP TABLE IF EXISTS "{tbl.table_name}"'))
+            db.execute(text(f'DROP TABLE IF EXISTS "{tbl.table_name}"'))
         db.delete(ds)
         removed += 1
 
@@ -145,7 +161,7 @@ class IngestionService:
                     df = pd.read_csv(bio, encoding="latin1", nrows=settings.MAX_IMPORT_ROWS)
             elif ext in [".xlsx", ".xls"]:
                 if ext == ".xlsx":
-                    max_uncompressed = max(settings.MAX_UPLOAD_MB * 10, 50) * 1024 * 1024
+                    max_uncompressed = min(max(settings.MAX_UPLOAD_MB * 5, 50), 100) * 1024 * 1024
                     with zipfile.ZipFile(bio) as zf:
                         if sum(info.file_size for info in zf.infolist()) > max_uncompressed:
                             raise ValueError("Decompressed Excel file exceeds safety limit")
@@ -248,16 +264,14 @@ class IngestionService:
             with engine.begin() as conn:
                 conn.execute(text(create_sql))
                 
-            # 5. Load records to PostgreSQL table in 5,000-row chunks
-            # Explicitly coerce values into their target types to prevent insertion failures
-            clean_df = df.copy()
+            # 5. Load records to database table in 5,000-row chunks (coerce in place to avoid doubling RAM)
             for col, col_type in col_types.items():
                 if col_type == "TIMESTAMP":
-                    clean_df[col] = pd.to_datetime(clean_df[col], errors='coerce')
+                    df[col] = pd.to_datetime(df[col], errors='coerce')
                 elif col_type in ("INTEGER", "BIGINT", "REAL", "DOUBLE PRECISION"):
-                    clean_df[col] = pd.to_numeric(clean_df[col], errors='coerce')
+                    df[col] = pd.to_numeric(df[col], errors='coerce')
 
-            clean_df.to_sql(
+            df.to_sql(
                 table_name,
                 con=engine,
                 if_exists="append",
@@ -340,8 +354,9 @@ class IngestionService:
 
         except Exception as e:
             db.rollback()
+            logger.exception("Dataset ingestion failed for %s (table=%s)", filename, table_name)
             dataset.status = "failed"
-            dataset.error_summary = str(e)
+            dataset.error_summary = "Failed to ingest dataset into the database."
             db.commit()
             # Clean up created table if it failed
             try:

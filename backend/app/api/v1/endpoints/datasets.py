@@ -1,12 +1,13 @@
-from typing import List, Optional
+from typing import List
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from app.core.config import settings
-from app.core.database import get_db, engine
+from app.core.database import get_db, engine, query_engine
+from app.core.logging import logger
 from app.core.security import require_api_key, check_rate_limit
 from app.models.models import Dataset, DatasetTable, ColumnMetadata
-from app.services.ingestion import IngestionService
+from app.services.ingestion import IngestionService, cleanup_expired_data
 from app.schemas.chat import DatasetResponse
 
 router = APIRouter()
@@ -47,6 +48,12 @@ async def upload_dataset(
             )
         chunks.append(chunk)
     content = b"".join(chunks)
+
+    try:
+        cleanup_expired_data(db)
+    except Exception:
+        db.rollback()
+        logger.exception("Failed to clean up expired data during upload")
 
     try:
         dataset = IngestionService.ingest_dataset(
@@ -92,7 +99,7 @@ def preview_dataset(
     if not ds_table:
         raise HTTPException(status_code=404, detail="Dataset table not found")
         
-    with engine.connect() as conn:
+    with query_engine.connect() as conn:
         res = conn.execute(text(f'SELECT * FROM "{ds_table.table_name}" LIMIT :lim'), {"lim": limit})
         cols = list(res.keys())
         rows = [list(r) for r in res.fetchall()]

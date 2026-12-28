@@ -2,6 +2,7 @@ import time
 import uuid
 import re
 from typing import Dict, Any, List, Optional
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.core.database import query_engine
@@ -67,6 +68,58 @@ class QueryOrchestrator:
     """
 
     @classmethod
+    def _reject_query(
+        cls,
+        db: Session,
+        conversation_id: str,
+        question: str,
+        proposed_sql: Optional[str],
+        active_dataset: Dataset,
+        table_name: str,
+        spe: SQLPolicyError,
+        diag: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        diag["sql_validation"] = f"rejected: {spe.message}"
+        diag["final_status"] = "rejected"
+        diag["execution_status"] = "not_queried"
+        log_diagnostic_event(diag)
+        ans = f"Security Policy Rejected Query: {spe.message}"
+        asst_msg = Message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=ans,
+            metadata_json={
+                "sql": proposed_sql,
+                "dataset_id": str(active_dataset.id),
+                "table_name": table_name,
+                "error_category": spe.code
+            }
+        )
+        q_run = QueryRun(
+            conversation_id=conversation_id,
+            question=question,
+            generated_sql=proposed_sql,
+            status="rejected",
+            error_category=spe.code
+        )
+        db.add(asst_msg)
+        db.add(q_run)
+        db.commit()
+        return {
+            "message_id": asst_msg.id,
+            "answer": ans,
+            "sql": proposed_sql,
+            "columns": [],
+            "rows": [],
+            "row_count": 0,
+            "sections": None,
+            "visualization": None,
+            "status": "rejected",
+            "clarification_question": None,
+            "warnings": [spe.message]
+        }
+
+    @classmethod
     def process_message(
         cls,
         db: Session,
@@ -101,8 +154,10 @@ class QueryOrchestrator:
             "final_status": "in_progress"
         }
         
-        # 1. Ensure conversation exists (creates an isolated thread if not already created)
-        conv = db.query(Conversation).filter(Conversation.id == conversation_id, Conversation.owner_id == owner_id).first()
+        # 1. Ensure conversation exists (reject collisions with another owner's conversation_id)
+        conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        if conv and conv.owner_id != owner_id:
+            raise HTTPException(status_code=404, detail="Conversation not found")
         if not conv:
             conv = Conversation(id=conversation_id, owner_id=owner_id, title="Data Analysis")
             db.add(conv)
@@ -569,45 +624,16 @@ class QueryOrchestrator:
 
             # If still rejected after fallback, record policy failure audit trail and return polite alert
             if not validated_sql:
-                diag["sql_validation"] = f"rejected: {spe.message}"
-                diag["final_status"] = "rejected"
-                diag["execution_status"] = "not_queried"
-                log_diagnostic_event(diag)
-                ans = f"Security Policy Rejected Query: {spe.message}"
-                asst_msg = Message(
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    content=ans,
-                    metadata_json={
-                        "sql": proposed_sql,
-                        "dataset_id": str(active_dataset.id),
-                        "table_name": table_name,
-                        "error_category": spe.code
-                    }
-                )
-                q_run = QueryRun(
+                return cls._reject_query(
+                    db=db,
                     conversation_id=conversation_id,
                     question=question,
-                    generated_sql=proposed_sql,
-                    status="rejected",
-                    error_category=spe.code
+                    proposed_sql=proposed_sql,
+                    active_dataset=active_dataset,
+                    table_name=table_name,
+                    spe=spe,
+                    diag=diag,
                 )
-                db.add(asst_msg)
-                db.add(q_run)
-                db.commit()
-                return {
-                    "message_id": asst_msg.id,
-                    "answer": ans,
-                    "sql": proposed_sql,
-                    "columns": [],
-                    "rows": [],
-                    "row_count": 0,
-                    "sections": None,
-                    "visualization": None,
-                    "status": "rejected",
-                    "clarification_question": None,
-                    "warnings": [spe.message]
-                }
 
         # 10. Bounded Execution & LLM Self-Correction Loop
         #     Uses dedicated `query_engine` configured with PostgreSQL session-level statement_timeout (5000ms).
@@ -677,7 +703,20 @@ class QueryOrchestrator:
                         raise exec_err
 
                     # Security Enforcement: Repaired SQL must pass AST validation again before running!
-                    current_sql = SQLPolicyValidator.validate_and_format(rep_sql, allowed_tables)
+                    try:
+                        current_sql = SQLPolicyValidator.validate_and_format(rep_sql, allowed_tables)
+                    except SQLPolicyError as repair_spe:
+                        diag["execution_repair_attempted"] = True
+                        return cls._reject_query(
+                            db=db,
+                            conversation_id=conversation_id,
+                            question=question,
+                            proposed_sql=rep_sql,
+                            active_dataset=active_dataset,
+                            table_name=table_name,
+                            spe=repair_spe,
+                            diag=diag,
+                        )
                     diag["execution_repair_attempted"] = True
                     diag["repaired_sql"] = current_sql
                     rep_diag = repair_plan.get("diagnostics") or {}

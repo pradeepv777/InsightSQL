@@ -105,7 +105,7 @@ export default function App() {
     };
   }, []);
 
-  // Warn before refresh/close when a dataset is active, and delete session data if the user confirms
+  // Warn before refresh/close when a dataset is active (keep sessionStorage/server data for reloads)
   useEffect(() => {
     if (!activeDataset) return;
 
@@ -114,24 +114,11 @@ export default function App() {
       e.returnValue = '';
     };
 
-    const handlePageHide = () => {
-      if (conversationId) {
-        apiFetch(`/api/v1/conversations/${conversationId}`, {
-          method: 'DELETE',
-          keepalive: true,
-        }).catch(() => {});
-      }
-      sessionStorage.removeItem('active_conversation_id');
-      sessionStorage.removeItem('active_dataset');
-    };
-
     window.addEventListener('beforeunload', handleBeforeUnload);
-    window.addEventListener('pagehide', handlePageHide);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [activeDataset, conversationId]);
+  }, [activeDataset]);
 
   const handleNewChat = async () => {
     if (isLoading || isUploading) return;
@@ -164,7 +151,6 @@ export default function App() {
       if (conversationId) {
         await apiFetch(`/api/v1/conversations/${conversationId}`, { method: 'DELETE' });
       }
-      await apiFetch(`/api/v1/datasets/${activeDataset.id}`, { method: 'DELETE' });
     } catch {
       // Proceed to clear local session even if the server already removed the record
     }
@@ -243,7 +229,7 @@ export default function App() {
     if (!activeDataset) return;
     await sendQuery(
       `Show complete table (${activeDataset.name})`,
-      `SELECT * FROM ${activeDataset.name}`,
+      'SELECT * FROM table',
       [activeDataset.id],
       'Here is the complete table data.'
     );

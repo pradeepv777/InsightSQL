@@ -1,7 +1,6 @@
 from typing import Dict, Any, List, Optional
 import json
 import re
-import logging
 import sqlglot
 from sqlglot import exp
 from app.core.config import settings

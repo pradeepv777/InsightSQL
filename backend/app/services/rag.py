@@ -2,7 +2,6 @@ from typing import List, Dict, Any, Optional
 import re
 from sqlalchemy.orm import Session
 from app.models.models import RetrievalDocument
-from app.core.config import settings
 
 def simple_tokenize(text: str) -> List[str]:
     """Extracts lowercase alphanumeric tokens, splitting camelCase identifiers."""

@@ -325,3 +325,56 @@ def test_llm_unavailable_ends_conversation_without_leaking_errors(monkeypatch):
         client.delete(f"/api/v1/conversations/{conv_id}")
         client.delete(f"/api/v1/datasets/{ds_id}")
 
+def test_conversation_delete_keeps_shared_dataset():
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_shared.csv", b"item,amount\nA,10\nB,20\n", "text/csv")}
+    ).json()["id"]
+    conv_a = client.post("/api/v1/conversations").json()["id"]
+    conv_b = client.post("/api/v1/conversations").json()["id"]
+    try:
+        client.post(
+            f"/api/v1/conversations/{conv_a}/messages",
+            json={"message": "How many rows and columns does this dataset have?", "dataset_ids": [ds_id]}
+        )
+        client.post(
+            f"/api/v1/conversations/{conv_b}/messages",
+            json={"message": "How many rows and columns does this dataset have?", "dataset_ids": [ds_id]}
+        )
+        assert client.delete(f"/api/v1/conversations/{conv_a}").status_code == 200
+        # Dataset must remain because conv_b still references it.
+        assert client.get(f"/api/v1/datasets/{ds_id}").status_code == 200
+        # Deleting the last conversation removes the dataset.
+        assert client.delete(f"/api/v1/conversations/{conv_b}").status_code == 200
+        assert client.get(f"/api/v1/datasets/{ds_id}").status_code == 404
+    finally:
+        client.delete(f"/api/v1/conversations/{conv_a}")
+        client.delete(f"/api/v1/conversations/{conv_b}")
+        client.delete(f"/api/v1/datasets/{ds_id}")
+
+def test_cross_owner_conversation_id_returns_404():
+    from fastapi import HTTPException
+    from app.core.database import SessionLocal
+    from app.models.models import Conversation
+    from app.services.orchestrator import QueryOrchestrator
+
+    db = SessionLocal()
+    conv_id = "cross-owner-collision-test"
+    try:
+        db.add(Conversation(id=conv_id, owner_id="alice", title="Alice"))
+        db.commit()
+        with pytest.raises(HTTPException) as exc:
+            QueryOrchestrator.process_message(
+                db=db,
+                conversation_id=conv_id,
+                question="hello",
+                owner_id="bob",
+            )
+        assert exc.value.status_code == 404
+    finally:
+        conv = db.query(Conversation).filter(Conversation.id == conv_id).first()
+        if conv:
+            db.delete(conv)
+            db.commit()
+        db.close()
+
