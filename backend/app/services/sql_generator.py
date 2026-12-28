@@ -99,6 +99,31 @@ def _build_llm_client(llm_key: str):
     return provider, OpenAI(api_key=llm_key)
 
 
+_DEFAULT_LLM_MODEL = "openai/gpt-oss-120b"
+
+
+def _normalize_columns(columns: Optional[List[Any]]) -> List[Dict[str, Any]]:
+    normalized = []
+    for c in (columns or []):
+        if isinstance(c, dict):
+            normalized.append({
+                "name": str(c.get("name", "")),
+                "type": str(c.get("type", "text")),
+                "unique_count": c.get("unique_count"),
+                "samples": c.get("samples"),
+            })
+        elif isinstance(c, str):
+            parts = c.split(None, 1)
+            normalized.append({"name": parts[0], "type": parts[1] if len(parts) > 1 else "text"})
+        else:
+            normalized.append({"name": str(c), "type": "text"})
+    return normalized
+
+
+def _last_sql(conversation_context: Optional[List[Dict[str, str]]]) -> Optional[str]:
+    return next((m.get("sql") for m in reversed(conversation_context or []) if m.get("sql")), None)
+
+
 def _sql_quote(value: str) -> str:
     """Escapes single quotes for safe embedding inside a SQL string literal."""
     return value.replace("'", "''")
@@ -297,22 +322,7 @@ class SQLGenerator:
         # 3. Check if LLM API is available and configured
         llm_key = settings.LLM_API_KEY
         
-        # Ensure columns is a normalized list of dicts with 'name' and 'type' (preserving profile metadata)
-        normalized_cols = []
-        for c in (columns or []):
-            if isinstance(c, dict):
-                normalized_cols.append({
-                    "name": str(c.get("name", "")),
-                    "type": str(c.get("type", "text")),
-                    "unique_count": c.get("unique_count"),
-                    "samples": c.get("samples"),
-                })
-            elif isinstance(c, str):
-                parts = c.split(None, 1)
-                normalized_cols.append({"name": parts[0], "type": parts[1] if len(parts) > 1 else "text"})
-            else:
-                normalized_cols.append({"name": str(c), "type": "text"})
-        columns = normalized_cols
+        columns = _normalize_columns(columns)
 
         schema_desc = schema_override or _format_schema_desc(table_name, columns)
         context_str = "\n".join(retrieved_context or [])
@@ -338,13 +348,12 @@ class SQLGenerator:
         if llm_key and llm_key.strip():
             provider, client = _build_llm_client(llm_key)
 
-            model_name = settings.LLM_MODEL or "openai/gpt-oss-120b"
+            model_name = settings.LLM_MODEL or _DEFAULT_LLM_MODEL
             models_to_try = [model_name]
             if provider == "groq":
-                if "120b" in model_name and "openai/gpt-oss-20b" not in models_to_try:
-                    models_to_try.append("openai/gpt-oss-20b")
-                elif "20b" in model_name and "openai/gpt-oss-120b" not in models_to_try:
-                    models_to_try.append("openai/gpt-oss-120b")
+                alt = "openai/gpt-oss-20b" if "120b" in model_name else _DEFAULT_LLM_MODEL if "20b" in model_name else None
+                if alt and alt not in models_to_try:
+                    models_to_try.append(alt)
 
             last_error = None
             for current_model in models_to_try:
@@ -446,19 +455,7 @@ class SQLGenerator:
                 "diagnostics": {"mode": "execution_repair", "fresh_response": False}
             }
 
-        # Normalize columns for the schema description (preserving profile metadata)
-        normalized_cols = []
-        for c in (columns or []):
-            if isinstance(c, dict):
-                normalized_cols.append({
-                    "name": str(c.get("name", "")),
-                    "type": str(c.get("type", "text")),
-                    "unique_count": c.get("unique_count"),
-                    "samples": c.get("samples"),
-                })
-            else:
-                normalized_cols.append({"name": str(c), "type": "text"})
-        columns = normalized_cols
+        columns = _normalize_columns(columns)
 
         schema_desc = schema_override or _format_schema_desc(table_name, columns)
         history_lines = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in (conversation_context or [])]
@@ -474,7 +471,7 @@ class SQLGenerator:
         )
 
         provider, client = _build_llm_client(llm_key)
-        model_name = settings.LLM_MODEL or "openai/gpt-oss-120b"
+        model_name = settings.LLM_MODEL or _DEFAULT_LLM_MODEL
 
         try:
             response = client.chat.completions.create(
@@ -561,9 +558,22 @@ class SQLGenerator:
                     if kw in c:
                         return col_map[c]
             if prefer_numeric:
-                num_cols = [c["name"] for c in columns if any(t in c["type"].lower() for t in ["int", "double", "float", "numeric", "bigint"])]
+                num_cols = [
+                    c["name"] for c in columns
+                    if any(t in c["type"].lower() for t in ["int", "double", "float", "numeric", "bigint", "real", "decimal"])
+                ]
                 return num_cols[0] if num_cols else columns[0]["name"]
             return None
+
+        def find_mentioned_cols(text_q: str) -> List[str]:
+            matches = []
+            for c in col_names:
+                if len(c) > 1:
+                    m = re.search(r'\b' + re.escape(c) + r'\b', text_q)
+                    if m:
+                        matches.append((m.start(), col_map[c]))
+            matches.sort(key=lambda item: item[0])
+            return [name for _, name in matches]
 
         # 1. Follow-up query resolution using conversation history
         is_filter_change = any(w in q for w in ["filter to", "filter by", "where", "change filter"]) or bool(re.search(r'[a-zA-Z_]+\s*(>=|<=|>|<|=|!=)\s*[0-9.]+', q))
@@ -577,11 +587,7 @@ class SQLGenerator:
                     break
 
             # Find last SQL from conversation context
-            last_sql = None
-            for m in reversed(conversation_context):
-                if m.get("sql"):
-                    last_sql = m.get("sql")
-                    break
+            last_sql = _last_sql(conversation_context)
 
             if matched_col:
                 if last_sql:
@@ -627,11 +633,7 @@ class SQLGenerator:
 
         # 1c. Follow-up query changing a filter while preserving previous request's context
         if is_filter_change and conversation_context:
-            last_sql = None
-            for m in reversed(conversation_context):
-                if m.get("sql"):
-                    last_sql = m.get("sql")
-                    break
+            last_sql = _last_sql(conversation_context)
 
             # Check if filter specifies a comparison like pulse > 100 or pulse >= 120
             comp_match = re.search(r'([a-zA-Z_]+)\s*(>=|<=|>|<|=|!=)\s*([0-9.]+)', q)
@@ -677,7 +679,7 @@ class SQLGenerator:
             re.search(r"\b(higher|highest|lower|lowest)\b", q) or
             any(w in q for w in ["previous comparison", "that group", "higher rate", "highest rate"])
         ):
-            last_sql = next((m.get("sql") for m in reversed(conversation_context) if m.get("sql")), "")
+            last_sql = _last_sql(conversation_context) or ""
             group_match = re.search(r'GROUP BY\s+"?([A-Za-z0-9_]+)"?', last_sql, re.IGNORECASE)
             prev_group_col = group_match.group(1) if group_match else None
             
@@ -703,13 +705,11 @@ class SQLGenerator:
 
         # 1c. Highest and lowest / Maximum and minimum non-null rows
         if (any(h in q for h in ["highest", "max", "maximum", "most"]) and any(l in q for l in ["lowest", "min", "minimum", "least"])) or ("highest and lowest" in q):
-            target_metric = None
-            for c in col_names:
-                if c in q:
-                    target_metric = col_map[c]
-                    break
-            if not target_metric:
-                target_metric = find_col(["calories", "income", "salary", "sales", "amount", "price", "revenue", "pulse", "total"], prefer_numeric=True)
+            mentioned = find_mentioned_cols(q)
+            target_metric = mentioned[0] if mentioned else find_col(
+                ["value", "amount", "price", "revenue", "sales", "income", "salary"],
+                prefer_numeric=True,
+            )
             
             if target_metric:
                 sql = (
@@ -728,9 +728,22 @@ class SQLGenerator:
 
         # 2. Rate comparisons / Breakdown by dimension (e.g. "Compare rate across <dimension>")
         if any(w in q for w in ["compare", "rate", "rates", "breakdown", "proportion", "percentage"]):
-            group_col = next((col_map[c] for c in col_names if len(c) > 2 and c in q), None)
-            target_col = next((col_map[c] for c in col_names if len(c) > 2 and c in q and c != (group_col or '').lower()), None)
-            
+            mentioned = find_mentioned_cols(q)
+            group_col = None
+            target_col = None
+
+            prep_match = re.search(r'\b(?:across|by|per|for)\s+(?:each\s+|the\s+)?(.+?)(?:\s*$|[?.!,])', q)
+            if prep_match:
+                after_prep = find_mentioned_cols(prep_match.group(1))
+                if after_prep:
+                    group_col = after_prep[0]
+                    target_col = next((c for c in mentioned if c != group_col), None)
+
+            if not group_col and not target_col and len(mentioned) >= 2:
+                target_col, group_col = mentioned[0], mentioned[1]
+            elif not target_col and mentioned:
+                target_col = next((c for c in mentioned if c != group_col), mentioned[0])
+
             if not group_col and target_col:
                 group_col = next((col_map[c] for c in col_names if c != target_col.lower() and not any(t in c for t in ["id", "date"])), None)
 
@@ -792,7 +805,11 @@ class SQLGenerator:
 
         # 6. Unfiltered Average (e.g. "What is the average value of all orders?")
         if "average" in q or "avg" in q or "mean" in q:
-            val_col = find_col(["net_amount", "order_value", "total", "amount", "price", "sales", "val", "cost", "revenue", "monthlyincome", "income", "salary"], prefer_numeric=True)
+            mentioned = find_mentioned_cols(q)
+            val_col = mentioned[0] if mentioned else find_col(
+                ["net_amount", "order_value", "amount", "price", "value", "sales", "cost", "revenue", "income", "salary"],
+                prefer_numeric=True,
+            )
             sql = f'SELECT {_round_avg(val_col)} AS average_{val_col} FROM "{table_name}";'
             return {
                 "status": "query",
@@ -832,7 +849,11 @@ class SQLGenerator:
 
         # 9. Duplicates (e.g. "How many duplicate customer IDs are there?")
         if "duplicate" in q:
-            id_col = find_col(["customer_id", "customer", "order_id", "id", "user_id", "employeenumber"]) or col_names[0]
+            mentioned = find_mentioned_cols(q)
+            id_col = mentioned[0] if mentioned else (
+                next((col_map[c] for c in col_names if c == "id" or c.endswith("_id") or c.endswith("id")), None)
+                or col_names[0]
+            )
             sql = f'SELECT "{id_col}", COUNT(*) AS occurrences FROM "{table_name}" GROUP BY "{id_col}" HAVING COUNT(*) > 1;'
             return {
                 "status": "query",
