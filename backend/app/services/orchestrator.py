@@ -17,7 +17,7 @@ _HEADING_COLUMN_NAMES = {
 }
 
 _PERCENTAGE_RATE_EXCLUSIONS = {"dailyrate", "hourlyrate", "monthlyrate"}
-_CURRENCY_KEYWORDS = ("income", "salary", "amount", "price", "revenue", "cost")
+_CURRENCY_KEYWORDS = ("income", "salary", "amount", "price", "revenue", "cost", "charge", "fare")
 _COUNT_OR_PCT_KEYWORDS = ("count", "total", "rows", "occurrences", "pct", "percent")
 _NON_COMMA_KEYWORDS = ("year", "zip", "postal", "phone")
 
@@ -350,6 +350,11 @@ class QueryOrchestrator:
         is_single_table = len(all_ds_tables) == 1
         asks_rows_and_cols = is_single_table and bool(
             re.search(
+                r"^\s*(?:how\s+big\s+is\s+(?:this|the|my)\s+(?:file|dataset|table|data)|"
+                r"(?:what\s+is\s+the\s+)?size\s+of\s+(?:this|the|my)\s+(?:file|dataset|table|data))\s*\??\s*$",
+                q_lower,
+            )
+            or re.search(
                 r"^\s*(?:how\s+many|what\s+(?:is|are)\s+the|total|count\s+of|number\s+of|show|give\s+me)?\s*"
                 r"(?:rows?|records?)\s+(?:and|&)\s+columns?"
                 r"(?:\s+(?:are|does|in|of|this|the|my|dataset|table|data|have|contain|there))*\s*\??\s*$",
@@ -401,7 +406,10 @@ class QueryOrchestrator:
             )
 
         # Fast-Path: Missing-value profiles cached during ingestion in ColumnMetadata.profile_json
-        if is_single_table and any(p in q_lower for p in ("missing-value counts", "missing value", "null count", "show missing")):
+        if is_single_table and any(p in q_lower for p in (
+            "missing-value counts", "missing value", "null count", "show missing",
+            "what is missing", "whats missing", "what's missing", "any missing",
+        )):
             rows = []
             has_missing = False
             for col in columns_meta:
@@ -429,7 +437,7 @@ class QueryOrchestrator:
             target = dict_match.group(1).strip().strip("`'\"? ")
             col_def = RAGService.get_column_definition(db, target, [active_dataset.id])
             ans = (
-                f"Data definition for `{target}`: {col_def}"
+                _sanitize_table_names(f"Data definition for `{target}`: {col_def}", all_ds_tables, active_dataset.display_name)
                 if col_def else
                 f"No documentation or definition was found for `{target}` in the uploaded dataset dictionary."
             )
@@ -705,10 +713,13 @@ class QueryOrchestrator:
                 else:
                     summary = f"{safe_explanation_sentence} The value is {fmt}."
             else:
-                fields = [
-                    f"{cols[i].replace('_', ' ')}: {_format_cell_value(formatted_rows[0][i], cols[i])}"
-                    for i in range(min(len(cols), 6))
-                ]
+                fields = []
+                for i in range(min(len(cols), 6)):
+                    raw_val = formatted_rows[0][i]
+                    fmt_val = _format_cell_value(raw_val, cols[i])
+                    if raw_val is not None and _is_percentage_column(cols[i]):
+                        fmt_val += "%"
+                    fields.append(f"{cols[i].replace('_', ' ')}: {fmt_val}")
                 summary = f"{safe_explanation_sentence}\n" + "\n".join(f"- {f}" for f in fields)
                 if len(cols) > 6:
                     summary += f"\n(Plus {len(cols) - 6} more fields in the table below.)"

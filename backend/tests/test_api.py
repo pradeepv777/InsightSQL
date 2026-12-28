@@ -378,3 +378,46 @@ def test_cross_owner_conversation_id_returns_404():
             db.commit()
         db.close()
 
+def test_dictionary_fast_path_sanitizes_internal_table_name():
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_dict_clean.csv", b"attrition,age\nYes,30\nNo,40\n", "text/csv")}
+    ).json()["id"]
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    try:
+        res = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "what does the attrition column mean?", "dataset_ids": [ds_id]}
+        )
+        assert res.status_code == 200
+        ans = res.json()["answer"]
+        assert "ds_tbl_" not in ans
+        assert "test_dict_clean" in ans
+    finally:
+        client.delete(f"/api/v1/conversations/{conv_id}")
+
+def test_casual_metadata_and_missing_fast_paths():
+    ds_id = client.post(
+        "/api/v1/datasets",
+        files={"file": ("test_casual.csv", b"name,score\nA,10\nB,\n", "text/csv")}
+    ).json()["id"]
+    conv_id = client.post("/api/v1/conversations").json()["id"]
+    try:
+        r_size = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "how big is this file?", "dataset_ids": [ds_id]}
+        ).json()
+        assert r_size["status"] == "success"
+        assert r_size["sql"] is None
+        assert "2 rows" in r_size["answer"] and "2 columns" in r_size["answer"]
+
+        r_miss = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"message": "what is missing in this data", "dataset_ids": [ds_id]}
+        ).json()
+        assert r_miss["status"] == "success"
+        assert r_miss["sql"] is None
+        assert "missing_count" in r_miss["columns"]
+    finally:
+        client.delete(f"/api/v1/conversations/{conv_id}")
+

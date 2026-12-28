@@ -24,9 +24,17 @@ def test_format_cell_value_edge_cases():
     assert _format_cell_value(10042, "order_id") == "10042"
     assert _format_cell_value(12, "salary_count") == "12"
     assert _format_cell_value(-50, "amount") == "-$50.00"
+    assert _format_cell_value(32050.23, "avg_charges") == "$32,050.23"
+    assert _format_cell_value(84.15, "avg_fare") == "$84.15"
     assert _format_cell_value("0.0042", "p_value") == "0.0042"
     assert _format_cell_value("1e-05", "ratio") == "1e-05"
     assert _format_cell_value(None, "amount") == "N/A"
+
+
+def test_sqlite_prompt_warns_union_all_branch_subqueries():
+    from app.services.sql_generator import _SQLITE_GUIDANCE
+    assert "union all" in _SQLITE_GUIDANCE.lower()
+    assert "order by" in _SQLITE_GUIDANCE.lower() and "limit" in _SQLITE_GUIDANCE.lower()
 
 
 def test_generic_data_columns_are_not_headings():

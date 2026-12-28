@@ -67,6 +67,7 @@ SQLite syntax rules:
 - Use SQLite functions: strftime()/date()/julianday() instead of TO_CHAR, DATE_TRUNC, EXTRACT, or INTERVAL.
 - Never use PostgreSQL `::` casts. Use CAST(x AS REAL), CAST(x AS TEXT), or plain ROUND(x, 2).
 - Use || for string concatenation.
+- In UNION ALL queries, wrap EVERY branch that has ORDER BY or LIMIT in a subquery: SELECT * FROM (SELECT ... ORDER BY ... LIMIT 1) UNION ALL SELECT * FROM (SELECT ... ORDER BY ... LIMIT 1).
 """
 
 
