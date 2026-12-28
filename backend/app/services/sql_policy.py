@@ -3,6 +3,12 @@ import sqlglot
 from sqlglot import exp
 from app.core.config import settings
 
+# Write/DDL AST nodes forbidden anywhere in the query (including inside CTEs/subqueries)
+DISALLOWED_NODES = (
+    exp.Insert, exp.Update, exp.Delete, exp.Drop, exp.Alter,
+    exp.Create, exp.TruncateTable, exp.Command, exp.Into,
+)
+
 # Functions prohibited because they interact with server filesystem, process execution, or sleep
 DISALLOWED_FUNCTIONS = {
     "pg_sleep", "pg_read_file", "pg_read_binary_file", "pg_write_file",
@@ -84,6 +90,9 @@ class SQLPolicyValidator:
         ctes = {cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)}
         
         for node in root.walk():
+            if isinstance(node, DISALLOWED_NODES):
+                raise SQLPolicyError("Only SELECT queries are permitted", "NOT_SELECT_STATEMENT")
+
             # Check for disallowed functions (both anonymous and typed sqlglot nodes)
             if isinstance(node, exp.Anonymous):
                 func_name = node.name.lower()

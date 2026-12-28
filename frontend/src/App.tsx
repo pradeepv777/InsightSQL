@@ -461,6 +461,24 @@ export default function App() {
               <div ref={messagesEndRef} />
             </div>
 
+            {uploadError && (
+              <div
+                role="alert"
+                className={`mx-4 md:mx-12 mb-2 px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+                  isDarkMode ? 'bg-red-950/30 border-red-900/50 text-red-300' : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                <span>{uploadError}</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadError(null)}
+                  className="underline font-medium hover:opacity-80 cursor-pointer flex-shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             <ChatInput
               input={input}
               isDarkMode={isDarkMode}

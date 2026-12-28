@@ -29,6 +29,12 @@ def test_reject_multiple_statements():
         SQLPolicyValidator.validate_and_format(sql, allowed)
     assert exc.value.code in ["MULTIPLE_STATEMENTS", "DISALLOWED_KEYWORD"]
 
+def test_reject_write_inside_cte():
+    sql = 'WITH d AS (DELETE FROM ds_tbl_orders RETURNING *) SELECT * FROM d'
+    with pytest.raises(SQLPolicyError) as exc:
+        SQLPolicyValidator.validate_and_format(sql, {"ds_tbl_orders"})
+    assert exc.value.code == "NOT_SELECT_STATEMENT"
+
 def test_reject_unauthorized_table():
     sql = 'SELECT * FROM "secret_users_table"'
     allowed = {"ds_tbl_orders"}
